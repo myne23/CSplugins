@@ -1,0 +1,259 @@
+[
+    {
+        "iconUrl": "https://www.animelatinohd.com/favicon.ico",
+        "fileHash": "sha256-5a9e6e7d9572e01c053ae36eb487440d3345c7d35655db85e601ce2a4183f8b7",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/myne23/CSplugins",
+        "fileSize": 137872,
+        "status": 1,
+        "language": "es",
+        "authors": [
+            "mmilew"
+        ],
+        "tvTypes": [
+            "Anime",
+            "AnimeMovie",
+            "OVA"
+        ],
+        "version": 36,
+        "internalName": "AnimeLHD",
+        "description": "AnimeLHD (animelatinohd.com): anime sub, latino y castellano",
+        "url": "https://raw.githubusercontent.com/myne23/CSplugins/builds/AnimeLHD.cs3",
+        "name": "AnimeLHD"
+    },
+    {
+        "iconUrl": "https://ww3.animeonline.ninja/favicon.ico",
+        "fileHash": "sha256-8f677b8d25a42117e6a0a7f17b2ba86cddf7c0d9a7deec143f7899baf8bb6f1c",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/myne23/CSplugins",
+        "fileSize": 38879,
+        "status": 1,
+        "language": "es",
+        "authors": [
+            "mmilew"
+        ],
+        "tvTypes": [
+            "TvSeries"
+        ],
+        "version": 3,
+        "internalName": "AnimeOnline",
+        "description": "AnimeOnline provider",
+        "url": "https://raw.githubusercontent.com/myne23/CSplugins/builds/AnimeOnline.cs3",
+        "name": "AnimeOnline"
+    },
+    {
+        "iconUrl": "https://animeyt.cc/",
+        "fileHash": "sha256-f31d254ae1e0dd6ec056568bd3479680476a0acd6fe9f2f2dcc032baceb5ab0c",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/myne23/CSplugins",
+        "fileSize": 192976,
+        "status": 1,
+        "language": "es",
+        "authors": [
+            "mmilew"
+        ],
+        "tvTypes": [
+            "Anime",
+            "TvSeries",
+            "AnimeMovie"
+        ],
+        "version": 4,
+        "internalName": "AnimES",
+        "description": "AnimES provider",
+        "url": "https://raw.githubusercontent.com/myne23/CSplugins/builds/AnimES.cs3",
+        "name": "AnimES"
+    },
+    {
+        "iconUrl": "https://ani.pm/favicon-32x32.png",
+        "fileHash": "sha256-fb1fe892f5a20c404a5e1544bdf4db2e3a7a4078b9b7c3d851a05071b2c46203",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/myne23/CSplugins",
+        "fileSize": 36836,
+        "status": 1,
+        "language": "es",
+        "authors": [
+            "mmilew"
+        ],
+        "tvTypes": [
+            "Anime",
+            "AnimeMovie",
+            "OVA"
+        ],
+        "version": 3,
+        "internalName": "AniPm",
+        "description": "Ani.Pm: anime sub/dub en HD (cat\u00e1logo propio y servidores directos)",
+        "url": "https://raw.githubusercontent.com/myne23/CSplugins/builds/AniPm.cs3",
+        "name": "AniPm"
+    },
+    {
+        "iconUrl": "https://donghualife.com/favicon.ico",
+        "fileHash": "sha256-73fffe62d7490f9c8ea07f20342f73a3c47869356ebd64f247f1351d25e55aa2",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/myne23/CSplugins",
+        "fileSize": 117189,
+        "status": 1,
+        "language": "es",
+        "authors": [
+            "mmilew"
+        ],
+        "tvTypes": [
+            "Anime",
+            "AnimeMovie"
+        ],
+        "version": 2,
+        "internalName": "DonghuaLife",
+        "description": "DonghuaLife provider",
+        "url": "https://raw.githubusercontent.com/myne23/CSplugins/builds/DonghuaLife.cs3",
+        "name": "DonghuaLife"
+    },
+    {
+        "iconUrl": "https://donghuaworld.com/wp-content/uploads/2022/11/cropped-PicsArt_10-04-05.53.17-270x270.jpg",
+        "fileHash": "sha256-d6da3accf707d7b66fda191968ececcbfd34f9af71c01ff3a36da7d3a5b58fbb",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/myne23/CSplugins",
+        "fileSize": 42083,
+        "status": 1,
+        "language": "en",
+        "authors": [
+            "mmilew"
+        ],
+        "tvTypes": [
+            "Anime"
+        ],
+        "version": 1,
+        "internalName": "Donghuaworld",
+        "description": "DonghuaWorld provider",
+        "url": "https://raw.githubusercontent.com/myne23/CSplugins/builds/Donghuaworld.cs3",
+        "name": "Donghuaworld"
+    },
+    {
+        "iconUrl": "https://www.google.com/s2/favicons?sz=256&domain=henaojara.net",
+        "fileHash": "sha256-fd3d1fd10d6d9a284e0d9e2c7c431f048b79105b67c369e8c521d4008a7e04e0",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/myne23/CSplugins",
+        "fileSize": 77953,
+        "status": 1,
+        "language": "es",
+        "authors": [
+            "mmilew"
+        ],
+        "tvTypes": [
+            "Anime",
+            "AnimeMovie",
+            "OVA"
+        ],
+        "version": 2,
+        "internalName": "HenaoJara",
+        "description": "HenaoJara: anime latino, castellano y japon\u00e9s (sub) con reproductor multi-servidor",
+        "url": "https://raw.githubusercontent.com/myne23/CSplugins/builds/HenaoJara.cs3",
+        "name": "HenaoJara"
+    },
+    {
+        "iconUrl": "https://megadede.com/favicon.ico",
+        "fileHash": "sha256-6308c264f6e21af376c39ab4ff3263b770d72a3ef94ba3d55483cfd1b1363889",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/myne23/CSplugins",
+        "fileSize": 57945,
+        "status": 1,
+        "language": "es",
+        "authors": [
+            "mmilew"
+        ],
+        "tvTypes": [
+            "Movie",
+            "TvSeries",
+            "Anime"
+        ],
+        "version": 3,
+        "internalName": "Megadede",
+        "description": "Megadede provider",
+        "url": "https://raw.githubusercontent.com/myne23/CSplugins/builds/Megadede.cs3",
+        "name": "Megadede"
+    },
+    {
+        "iconUrl": "https://vww.monoschinos2.net/cdn/img/favicon.ico",
+        "fileHash": "sha256-1e7893810107170efeed2cf66364c9d9c8b6621efd51a5aad7c4c311e587b371",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/myne23/CSplugins",
+        "fileSize": 89966,
+        "status": 1,
+        "language": "es",
+        "authors": [
+            "mmilew"
+        ],
+        "tvTypes": [
+            "Anime",
+            "TvSeries",
+            "AnimeMovie"
+        ],
+        "version": 4,
+        "internalName": "MonosChinos",
+        "description": "MonosChinos \u2014 anime sub espa\u00f1ol",
+        "url": "https://raw.githubusercontent.com/myne23/CSplugins/builds/MonosChinos.cs3",
+        "name": "MonosChinos"
+    },
+    {
+        "iconUrl": "https://seriesdonghua.com/favicon.ico",
+        "fileHash": "sha256-b1fae8bda1d04fd06bda1f96f9bcc7a52c144bb9647e680eec7bb6f2cdf93ace",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/myne23/CSplugins",
+        "fileSize": 69617,
+        "status": 1,
+        "language": "es",
+        "authors": [
+            "mmilew"
+        ],
+        "tvTypes": [
+            "Anime"
+        ],
+        "version": 2,
+        "internalName": "SeriesDonghua",
+        "description": "SeriesDonghua + MundoDonghua provider",
+        "url": "https://raw.githubusercontent.com/myne23/CSplugins/builds/SeriesDonghua.cs3",
+        "name": "SeriesDonghua"
+    },
+    {
+        "iconUrl": "https://upload.wikimedia.org/wikipedia/commons/2/2f/Korduene_Logo.png",
+        "fileHash": "sha256-0e234efb1993aa04b4f2bd43190d678b8332818873dc0a6db21381bd2bce8130",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/myne23/CSplugins",
+        "fileSize": 84619,
+        "status": 1,
+        "language": "es",
+        "authors": [
+            "Cloudburst",
+            "Luna712"
+        ],
+        "tvTypes": [
+            "Movie",
+            "TvSeries"
+        ],
+        "version": 3,
+        "internalName": "W0Fl1X",
+        "description": "W0Fl1X provider",
+        "url": "https://raw.githubusercontent.com/myne23/CSplugins/builds/W0Fl1X.cs3",
+        "name": "W0Fl1X"
+    },
+    {
+        "iconUrl": "https://www.xiansear.net/icons/icon-192.png",
+        "fileHash": "sha256-00fc680c0ee5b68b0cffdc380bf4b0ca625cec4697706c1b53e79ea7b2ce8502",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/myne23/CSplugins",
+        "fileSize": 67210,
+        "status": 1,
+        "language": "es",
+        "authors": [
+            "mmilew"
+        ],
+        "tvTypes": [
+            "Anime",
+            "AnimeMovie",
+            "OVA"
+        ],
+        "version": 5,
+        "internalName": "Xiansear",
+        "description": "Xiansear: donghua en espa\u00f1ol (sub) con servidores Wyvern, Rumble y Dailymotion",
+        "url": "https://raw.githubusercontent.com/myne23/CSplugins/builds/Xiansear.cs3",
+        "name": "Xiansear"
+    }
+]
