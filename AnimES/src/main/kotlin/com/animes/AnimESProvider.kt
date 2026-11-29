@@ -45,8 +45,15 @@ private const val UPN_KEY = "kiemtienmua911ca"
 private const val UPN_IV = "1234567890oiuytr"
 
 private const val EXTRACTOR_TIMEOUT_MS = 7_000L
-private const val ANIMEAV_TIMEOUT_MS = 12_000L
+// El CAPTCHA PoW de Byse puede tardar varios segundos, así que el límite global
+// debe dar cabida a ese caso sin retener el resto de fuentes (que se publican al terminar).
+private const val ANIMEAV_TIMEOUT_MS = 45_000L
+private const val BYSE_TIMEOUT_MS = 30_000L
 private const val HOME_CACHE_MS = 180_000L
+
+// Player HLS usado por AnimeAV y por los contenedores de MyTsumi.
+private const val ZILLA_ORIGIN = "https://player.zilla-networks.com"
+private val ZILLA_PLAY_REGEX = Regex("""/play/([a-z0-9]{32})(?:$|[/?#])""", RegexOption.IGNORE_CASE)
 
 private const val TAG_ANIMEYT = "AnimeYT"
 private const val TAG_ANIMEAV = "AnimeAV"
@@ -82,10 +89,57 @@ private val AV_SERVER = Regex("""["']?(?:server|name|provider|host)["']?\s*:\s*[
 private val AV_LANGUAGE_BLOCK = Regex("""["']?(SUB|DUB)["']?\s*:\s*\[([\s\S]*?)\]""", RegexOption.IGNORE_CASE)
 private val AV_URL_FIELD = Regex("""["']?(?:url|link|embed|src)["']?\s*:\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
 private val AV_SERVER_FIELD = Regex("""["']?(?:server|name|provider|host)["']?\s*:\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+private val AV_NAMED_URL = Regex(
+    """["']?(HLS|UPNShare|Voe|Byse|Mega|MP4Upload|Archive\.org|OK\.ru|Bysekoze|AbyssPlayer)["']?\s*:\s*["'](https?:\\?/\\?/[^"']+|//[^"']+)["']""",
+    RegexOption.IGNORE_CASE
+)
+private val AV_OBJECT = Regex("""\{[^{}]{0,1800}\}""", RegexOption.DOT_MATCHES_ALL)
 
 private val MEGA_EMBED = Regex("""mega\.nz/[^?#]*embed/([^?#]+)""", RegexOption.IGNORE_CASE)
 private val MEGA_FALLBACK =
     Regex("""(?:embed/|/)([^#!?/\s]+)[#!]([^#!?\s]+)""", RegexOption.IGNORE_CASE)
+
+// Regex usadas en el escaneo de fuentes: compilarlas una sola vez evita
+// recompilarlas por cada etiqueta/URL de cada página.
+private val VOE_ID_REGEX = Regex(
+    """/engine/(?:hls2-c|hls2|download)/\d+/(?:\d+/)?([a-z0-9]{12,})""",
+    RegexOption.IGNORE_CASE
+)
+private val PERCENT_ESCAPE_REGEX = Regex("""%[0-9a-fA-F]{2}""")
+private val MEDIA_FILE_REGEX = Regex("""\.(?:m3u8|mp4|mpd|webm)$""", RegexOption.IGNORE_CASE)
+private val ASSET_REGEX = Regex("""\.(?:png|jpe?g|gif|webp|svg|css|js|ico|woff2?)(?:$|\?)""", RegexOption.IGNORE_CASE)
+private val EMBED_PATH_REGEX = Regex("""(?:embed|/e/|/v/|player|video|iframe|/d/|/file/)""", RegexOption.IGNORE_CASE)
+private val AD_HOST_REGEX = Regex("""(?:doubleclick|googlesyndication|googleadservices|adservice)""", RegexOption.IGNORE_CASE)
+private val MYTSUMI_ID_REGEX = Regex("""(?:^|&)id=""")
+private val OKRU_EMBED_REGEX = Regex("""/videoembed/\d+""", RegexOption.IGNORE_CASE)
+private val TAG_REGEX = Regex("""<(?:iframe|a|button|source|video)\b[^>]*>""", RegexOption.IGNORE_CASE)
+private val URL_REGEX = Regex("""https?:\\?/\\?/[^\s"'<>\\)]+""", RegexOption.IGNORE_CASE)
+private val OPTIONS_REGEX = Regex(
+    """https?:\\?/\\?/(?:www\\?\.)?mytsumi\.com\\?/multiplayer\\?/options\.php[^\s"'<>\\]*""",
+    RegexOption.IGNORE_CASE
+)
+private val LOOSE_MYTSUMI_REGEX = Regex(
+    """(?:https?:)?//(?:www\.)?mytsumi\.com/(?:multiplayer/(?:options|contenedor)\.php|container\.php)[^\s"'<>\\]*""",
+    RegexOption.IGNORE_CASE
+)
+private val SCRIPT_TAG_REGEX = Regex(
+    """<script\b[^>]*\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)')[^>]*>""",
+    RegexOption.IGNORE_CASE
+)
+private val ATTR_PATTERNS = listOf("src", "data-src", "data-lazy-src", "href", "data-href",
+    "data-url", "data-player-url", "data-video", "data-embed").associateWith { name ->
+    Regex("""\b$name\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""", RegexOption.IGNORE_CASE)
+}
+private val PACKED_SCRIPT_REGEX = Regex(
+    """eval\(function\(p,a,c,k,e,d\)\{[\s\S]*?\}\(['"]([\s\S]*?)['"],\s*(\d+),\s*(\d+),\s*['"]([\s\S]*?)['"]\.split\(['"]\|['"]\)""",
+    RegexOption.IGNORE_CASE
+)
+private val BYSE_CODE_REGEX = Regex("""/(?:e|embed|sovm9|boh)/([a-z0-9_-]+)""", RegexOption.IGNORE_CASE)
+private val HLS_URL_REGEX = Regex("""\.m3u8(?:$|[?#])""", RegexOption.IGNORE_CASE)
+private val DASH_URL_REGEX = Regex("""\.mpd(?:$|[?#])""", RegexOption.IGNORE_CASE)
+private val RESOLUTION_REGEX = Regex("""RESOLUTION=\d+x(\d+)""", RegexOption.IGNORE_CASE)
+private val QUALITY_LABEL_REGEX = Regex("""(\d{3,4})\s*[pP]?""")
+private val DIRECT_MEDIA_REGEX = Regex(""".*\.(?:m3u8|mp4|mpd|webm)$""", RegexOption.IGNORE_CASE)
 
 /* ====================================================================
  * Helpers de título (para encontrar el anime en AnimeAV)
@@ -173,8 +227,7 @@ private fun dedupeKey(url: String): String {
     // VOE publica varias representaciones del mismo vídeo (index/master HLS y MP4)
     // con hosts CDN y tokens distintos. El ID estable permite conservar una sola.
     if (url.contains("cloudwindow-route.com", true)) {
-        val voeId = Regex("""/engine/(?:hls2-c|hls2|download)/\d+/(?:\d+/)?([a-z0-9]{12,})""", RegexOption.IGNORE_CASE)
-            .find(url)?.groupValues?.get(1)
+        val voeId = VOE_ID_REGEX.find(url)?.groupValues?.get(1)
         if (!voeId.isNullOrBlank()) return "voe:$voeId"
     }
 
@@ -1027,11 +1080,7 @@ class AnimESProvider : MainAPI() {
 
     private fun unpackPackedScripts(input: String): String {
         val output = StringBuilder()
-        val packed = Regex(
-            """eval\(function\(p,a,c,k,e,d\)\{[\s\S]*?\}\(['"]([\s\S]*?)['"],\s*(\d+),\s*(\d+),\s*['"]([\s\S]*?)['"]\.split\(['"]\|['"]\)""",
-            RegexOption.IGNORE_CASE
-        )
-        for (match in packed.findAll(input)) {
+        for (match in PACKED_SCRIPT_REGEX.findAll(input)) {
             try {
                 val payload = match.groupValues[1].replace("\\'", "'")
                 val radix = match.groupValues[2].toInt()
@@ -1068,19 +1117,31 @@ class AnimESProvider : MainAPI() {
 
     private fun collectSourceUrls(html: String, baseUrl: String): LinkedHashSet<String> {
         val found = linkedSetOf<String>()
-        val percentDecodedHtml = runCatching { URLDecoder.decode(html, "UTF-8") }.getOrDefault(html)
-        val source = (html + "\n" + percentDecodedHtml + "\n" + unpackPackedScripts(html))
-            .replace("\\/", "/")
-            .replace("\\u002F", "/", ignoreCase = true)
-            .replace("\\u0026", "&", ignoreCase = true)
-            .replace("&#x2f;", "/", ignoreCase = true)
-            .replace("&#47;", "/", ignoreCase = true)
-            .replace("&#x3a;", ":", ignoreCase = true)
-            .replace("&#58;", ":", ignoreCase = true)
-            .replace("&quot;", "\"", ignoreCase = true)
-            .replace("&#039;", "'", ignoreCase = true)
-            .replace("&#038;", "&")
-            .replace("&amp;", "&")
+        // Solo decodificar/desempaquetar cuando el HTML realmente lo necesita:
+        // hacerlo siempre triplicaba el texto a analizar en cada contenedor/script.
+        val pieces = linkedSetOf<String>()
+        pieces += html
+        if (PERCENT_ESCAPE_REGEX.containsMatchIn(html)) {
+            val decoded = runCatching { URLDecoder.decode(html, "UTF-8") }.getOrDefault(html)
+            if (decoded != html) pieces += decoded
+        }
+        if (html.contains("eval(function(p,a,c,k,e,d)", true)) {
+            val unpacked = unpackPackedScripts(html)
+            if (unpacked.isNotBlank()) pieces += unpacked
+        }
+        val source = pieces.joinToString("\n") { piece ->
+            piece.replace("\\/", "/")
+                .replace("\\u002F", "/", ignoreCase = true)
+                .replace("\\u0026", "&", ignoreCase = true)
+                .replace("&#x2f;", "/", ignoreCase = true)
+                .replace("&#47;", "/", ignoreCase = true)
+                .replace("&#x3a;", ":", ignoreCase = true)
+                .replace("&#58;", ":", ignoreCase = true)
+                .replace("&quot;", "\"", ignoreCase = true)
+                .replace("&#039;", "'", ignoreCase = true)
+                .replace("&#038;", "&")
+                .replace("&amp;", "&")
+        }
 
         fun add(value: String?) {
             val raw = value.orEmpty().trim().trimEnd(',', ';', ')', ']', '\\')
@@ -1092,24 +1153,23 @@ class AnimESProvider : MainAPI() {
             val host = uri.host.orEmpty().lowercase().removePrefix("www.")
             val path = uri.path.orEmpty()
             val lowerPath = path.lowercase()
-            val media = Regex("""\.(?:m3u8|mp4|mpd|webm)$""", RegexOption.IGNORE_CASE).containsMatchIn(path)
+            val media = MEDIA_FILE_REGEX.containsMatchIn(path)
             val mytsumiContainer = host == "mytsumi.com" &&
-                ((lowerPath == "/container.php" && uri.rawQuery.orEmpty().contains(Regex("""(?:^|&)id="""))) ||
+                ((lowerPath == "/container.php" && MYTSUMI_ID_REGEX.containsMatchIn(uri.rawQuery.orEmpty())) ||
                     lowerPath == "/multiplayer/options.php")
-            val okruPlayer = host == "ok.ru" && Regex("""/videoembed/\d+""", RegexOption.IGNORE_CASE).containsMatchIn(path)
+            val okruPlayer = host == "ok.ru" && OKRU_EMBED_REGEX.containsMatchIn(path)
             if (host == "youtube.com" || host.endsWith(".youtube.com") ||
                 host == "youtube-nocookie.com" || host.endsWith(".youtube-nocookie.com") || host == "youtu.be") return
             val knownProvider = host == "archive.org" || host.endsWith(".archive.org") ||
                 host == "ok.ru" || host.endsWith(".ok.ru") ||
-                host.contains("bysekoze") || host.contains("bysesukior") || host == "n1mwq.org" ||
+                host.contains("byse") || host == "n1mwq.org" || host.endsWith(".n1mwq.org") ||
+                host == "zilla-networks.com" || host.endsWith(".zilla-networks.com") ||
                 host == "abyssplayer.com" || host.endsWith(".abyssplayer.com") ||
                 host == "mega.nz" || host.endsWith(".mega.nz") || host == "mega.io" || host.endsWith(".mega.io") ||
                 host == "fireload.com" || host.endsWith(".fireload.com")
-            val asset = Regex("""\.(?:png|jpe?g|gif|webp|svg|css|js|ico|woff2?)(?:$|\?)""", RegexOption.IGNORE_CASE)
-                .containsMatchIn(uri.toString())
-            val embedPath = Regex("""(?:embed|/e/|/v/|player|video|iframe|/d/|/file/)""", RegexOption.IGNORE_CASE)
-                .containsMatchIn(path)
-            val adHost = Regex("""(?:doubleclick|googlesyndication|googleadservices|adservice)""", RegexOption.IGNORE_CASE).containsMatchIn(host)
+            val asset = ASSET_REGEX.containsMatchIn(uri.toString())
+            val embedPath = EMBED_PATH_REGEX.containsMatchIn(path)
+            val adHost = AD_HOST_REGEX.containsMatchIn(host)
             if (adHost || (asset && !mytsumiContainer)) return
             when {
                 media -> found += resolved
@@ -1120,23 +1180,17 @@ class AnimESProvider : MainAPI() {
             }
         }
 
-        val tagRegex = Regex("""<(?:iframe|a|button|source|video)\b[^>]*>""", RegexOption.IGNORE_CASE)
-        val attrNames = listOf("src", "data-src", "data-lazy-src", "href", "data-href", "data-url",
-            "data-player-url", "data-video", "data-embed")
-        for (m in tagRegex.findAll(source)) {
-            for (attr in attrNames) {
-                val a = Regex("""\b$attr\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""", RegexOption.IGNORE_CASE).find(m.value) ?: continue
+        for (m in TAG_REGEX.findAll(source)) {
+            for ((_, pattern) in ATTR_PATTERNS) {
+                val a = pattern.find(m.value) ?: continue
                 add(a.groupValues.drop(1).firstOrNull { it.isNotBlank() })
             }
         }
-        val urlRegex = Regex("""https?:\\?/\\?/[^\s"'<>\\)]+""", RegexOption.IGNORE_CASE)
-        for (m in urlRegex.findAll(source)) add(m.value)
-        val optionsRegex = Regex("""https?:\\?/\\?/(?:www\\?\.)?mytsumi\.com\\?/multiplayer\\?/options\.php[^\s"'<>\\]*""", RegexOption.IGNORE_CASE)
-        for (m in optionsRegex.findAll(source)) add(m.value.replace("\\/", "/").replace("\\u002F", "/", ignoreCase = true))
+        for (m in URL_REGEX.findAll(source)) add(m.value)
+        for (m in OPTIONS_REGEX.findAll(source)) add(m.value.replace("\\/", "/").replace("\\u002F", "/", ignoreCase = true))
         // MyTsumi puede aparecer dentro de atributos/JSON escapados y no como una URL
         // independiente. Normalizar entidades y capturar esos endpoints de forma explícita.
-        val looseMyTsumi = Regex("""(?:https?:)?//(?:www\.)?mytsumi\.com/(?:multiplayer/(?:options|contenedor)\.php|container\.php)[^\s"'<>\\]*""", RegexOption.IGNORE_CASE)
-        for (m in looseMyTsumi.findAll(source)) {
+        for (m in LOOSE_MYTSUMI_REGEX.findAll(source)) {
             val value = m.value.replace("&amp;", "&")
             add(if (value.startsWith("//")) "https:$value" else value)
         }
@@ -1151,12 +1205,6 @@ class AnimESProvider : MainAPI() {
         return java.util.Base64.getDecoder().decode(normalized + "=".repeat((4 - normalized.length % 4) % 4))
     }
 
-    private fun byseB64Encode(value: ByteArray): String =
-        java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(value)
-
-    private fun byseSha256(value: String): ByteArray =
-        java.security.MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8))
-
     private fun byseRotate(value: Int, count: Int): Int = Integer.rotateLeft(value, count)
 
     private fun byseMix(state: IntArray) {
@@ -1170,9 +1218,11 @@ class AnimESProvider : MainAPI() {
         state[1] = byseRotate(state[1] xor state[2], 7)
     }
 
-    private fun byseWorkHash(input: String): IntArray {
+    private fun byseWorkHash(input: String): IntArray = byseWorkHash(input, IntArray(512))
+
+    /** `memory` se reutiliza entre intentos del PoW: siempre se sobrescribe por completo. */
+    private fun byseWorkHash(input: String, memory: IntArray): IntArray {
         val state = intArrayOf(1779033703, 3144134277L.toInt(), 1013904242, 2773480762L.toInt())
-        val memory = IntArray(512)
         for (ch in input) {
             state[0] = byseRotate(state[0] + ch.code, 7)
             byseMix(state)
@@ -1219,9 +1269,14 @@ class AnimESProvider : MainAPI() {
         if (difficulty < 0 || difficulty > 32) return null
         if (difficulty <= 0) return "0"
         val started = System.nanoTime()
+        val memory = IntArray(512)
+        val input = StringBuilder(nonce.length + 12).append(nonce).append(':')
+        val baseLength = input.length
         var counter = 0
-        while (counter < 200000 && (System.nanoTime() - started) / 1000000 < 14000) {
-            if (byseLeadingZeroBits(byseWorkHash(nonce + ":" + counter)) >= difficulty) {
+        while (counter < 500000 && (System.nanoTime() - started) / 1000000 < 25000) {
+            input.setLength(baseLength)
+            input.append(counter)
+            if (byseLeadingZeroBits(byseWorkHash(input.toString(), memory)) >= difficulty) {
                 log("Byse PoW resuelto bits=" + difficulty + " intentos=" + (counter + 1))
                 return counter.toString()
             }
@@ -1232,43 +1287,12 @@ class AnimESProvider : MainAPI() {
         return null
     }
 
-    private fun byseFixedUnsigned(value: java.math.BigInteger): ByteArray {
-        val raw = value.toByteArray().let {
-            if (it.size > 32 && it[0] == 0.toByte()) it.copyOfRange(1, it.size) else it
-        }
-        val out = ByteArray(32)
-        val copy = raw.takeLast(32).toByteArray()
-        System.arraycopy(copy, 0, out, 32 - copy.size, copy.size)
-        return out
-    }
-
-    private fun byseDerSignatureToP1363(der: ByteArray): ByteArray {
-        var offset = 0
-        if (der.isEmpty() || der[offset++].toInt() != 0x30) error("firma ECDSA DER inválida")
-        var sequenceLength = der[offset++].toInt() and 0xff
-        if (sequenceLength and 0x80 != 0) {
-            val count = sequenceLength and 0x7f
-            sequenceLength = 0
-            repeat(count) { sequenceLength = (sequenceLength shl 8) or (der[offset++].toInt() and 0xff) }
-        }
-        if (der[offset++].toInt() != 0x02) error("firma ECDSA r inválida")
-        val rLength = der[offset++].toInt() and 0xff
-        val r = der.copyOfRange(offset, offset + rLength)
-        offset += rLength
-        if (der[offset++].toInt() != 0x02) error("firma ECDSA s inválida")
-        val sLength = der[offset++].toInt() and 0xff
-        val ss = der.copyOfRange(offset, offset + sLength)
-        fun fit(bytes: ByteArray): ByteArray {
-            val unsigned = if (bytes.size > 32 && bytes[0] == 0.toByte()) bytes.copyOfRange(1, bytes.size) else bytes
-            return ByteArray(32).also { out ->
-                val v = unsigned.takeLast(32).toByteArray()
-                System.arraycopy(v, 0, out, 32 - v.size, v.size)
-            }
-        }
-        return fit(r) + fit(ss)
-    }
-
-    private suspend fun bysePostJson(url: String, headers: Map<String, String>, payload: JSONObject, timeoutSeconds: Long = 15L): JSONObject {
+    private suspend fun bysePostJson(
+        url: String,
+        headers: Map<String, String>,
+        payload: JSONObject = JSONObject(),
+        timeoutSeconds: Long = 15L
+    ): JSONObject {
         val response = app.post(
             url,
             headers = headers + mapOf("Content-Type" to "application/json", "Accept" to "application/json"),
@@ -1279,11 +1303,15 @@ class AnimESProvider : MainAPI() {
         return JSONObject(response.text)
     }
 
-    /** Resolución manual de Bysekoze siguiendo el flujo de AnimeYT/Kino. */
-    private suspend fun resolveBysekoze(embed: String, sourcePage: String, sink: LinkSink) {
+    /** Resolución manual de Byse (byselapuix, bysekoze y variantes) con la API actual del sitio. */
+    private suspend fun resolveBysekoze(
+        embed: String,
+        sourcePage: String,
+        sink: LinkSink,
+        tag: String = TAG_ANIMEYT
+    ) {
         val input = runCatching { URI(embed) }.getOrNull() ?: return
-        val code = Regex("""/(?:e|embed|sovm9|boh)/([a-z0-9_-]+)""", RegexOption.IGNORE_CASE)
-            .find(input.path.orEmpty())?.groupValues?.getOrNull(1) ?: return
+        val code = BYSE_CODE_REGEX.find(input.path.orEmpty())?.groupValues?.getOrNull(1) ?: return
         val initialHeaders = mapOf("User-Agent" to byseUa, "Referer" to sourcePage)
         try {
             val page = app.get(embed, headers = initialHeaders, timeout = 9)
@@ -1292,7 +1320,7 @@ class AnimESProvider : MainAPI() {
             val origin = runCatching { URI(pageUrl).let { it.scheme + "://" + it.authority } }
                 .getOrDefault(input.scheme + "://" + input.authority)
             val pagePath = runCatching { URI(pageUrl).path.orEmpty() }.getOrDefault(input.path.orEmpty())
-            val embedMode = Regex("""/(?:e|embed|sovm9|boh)/""", RegexOption.IGNORE_CASE).containsMatchIn(pagePath)
+            val embedMode = BYSE_CODE_REGEX.containsMatchIn(pagePath)
             val prefix = origin + "/api/videos/" + code + if (embedMode) "/embed" else ""
             val headers = initialHeaders + mapOf(
                 "Origin" to origin,
@@ -1301,66 +1329,32 @@ class AnimESProvider : MainAPI() {
                 "X-Embed-Referer" to "https://mytsumi.com/",
                 "X-Embed-Parent" to embed
             )
-            val settingsResponse = app.get(prefix + "/settings", headers = headers, timeout = 12)
+            val settingsResponse = app.get(prefix + "/settings", headers = headers, timeout = 10)
             if (settingsResponse.code !in 200..299) error("settings HTTP " + settingsResponse.code)
             val settings = JSONObject(settingsResponse.text)
-            var fingerprint: JSONObject? = null
+
+            // El frontend actual manda un fingerprint vacío en las peticiones del reproductor.
+            // Ya no hace falta la atestación ECDSA antigua: eso ahorra dos requests por fuente.
+            val fingerprint = JSONObject()
             var captchaToken = ""
             if (settings.optBoolean("captcha_required", false)) {
-                val challenge = bysePostJson(origin + "/api/videos/access/challenge", headers, JSONObject(), 15)
-                val nonce = challenge.optString("nonce")
-                val challengeId = challenge.optString("challenge_id")
-                if (nonce.isBlank() || challengeId.isBlank()) error("challenge incompleto")
-                val generator = java.security.KeyPairGenerator.getInstance("EC")
-                generator.initialize(java.security.spec.ECGenParameterSpec("secp256r1"))
-                val pair = generator.generateKeyPair()
-                val public = pair.public as java.security.interfaces.ECPublicKey
-                val signer = java.security.Signature.getInstance("SHA256withECDSA")
-                signer.initSign(pair.private)
-                signer.update(nonce.toByteArray(Charsets.UTF_8))
-                val signature = byseB64Encode(byseDerSignatureToP1363(signer.sign()))
-                val random = java.security.SecureRandom().nextInt().toUInt().toLong() / 4294967295.0
-                fun fpHash(n: Double): String = byseB64Encode(byseSha256(n.toString()))
-                val client = JSONObject()
-                    .put("user_agent", byseUa).put("architecture", "arm").put("bitness", "32")
-                    .put("platform", "Android").put("platform_version", "6.0.1").put("model", "SM-G5510")
-                    .put("ua_full_version", "59.0.3071.125")
-                    .put("brand_full_versions", JSONArray().put(JSONObject().put("brand", "SamsungBrowser").put("version", "7.2")))
-                    .put("pixel_ratio", 1).put("screen_width", 1280).put("screen_height", 720).put("color_depth", 24)
-                    .put("languages", JSONArray().put("en-US")).put("timezone", "America/New_York")
-                    .put("hardware_concurrency", 4).put("device_memory", 2).put("touch_points", 1)
-                    .put("canvas_hash", fpHash(random)).put("audio_hash", fpHash(random + 1))
-                    .put("fonts_hash", fpHash(random + 3)).put("codecs_hash", fpHash(random + 4))
-                    .put("media_devices", "ai1ao1vi3").put("pointer_type", "coarse")
-                    .put("extra", JSONObject().put("vendor", "Samsung").put("appVersion", "7.2"))
-                val jwk = JSONObject().put("kty", "EC").put("crv", "P-256")
-                    .put("x", byseB64Encode(byseFixedUnsigned(public.w.affineX)))
-                    .put("y", byseB64Encode(byseFixedUnsigned(public.w.affineY)))
-                    .put("ext", true).put("key_ops", JSONArray().put("verify"))
-                val attest = bysePostJson(origin + "/api/videos/access/attest", headers,
-                    JSONObject().put("viewer_id", "").put("device_id", "").put("challenge_id", challengeId)
-                        .put("nonce", nonce).put("signature", signature).put("public_key", jwk)
-                        .put("client", client).put("storage", JSONObject())
-                        .put("attributes", JSONObject().put("entropy", "high")), 20)
-                if (attest.optString("token").isBlank() || attest.optString("viewer_id").isBlank() || attest.optString("device_id").isBlank()) {
-                    error("atestación incompleta")
-                }
-                fingerprint = JSONObject().put("token", attest.optString("token"))
-                    .put("viewer_id", attest.optString("viewer_id")).put("device_id", attest.optString("device_id"))
-                if (attest.has("confidence")) fingerprint.put("confidence", attest.opt("confidence"))
-                val captcha = bysePostJson(prefix + "/captcha", headers, JSONObject().put("fingerprint", fingerprint), 15)
+                val captcha = bysePostJson(prefix + "/captcha", headers,
+                    JSONObject().put("fingerprint", fingerprint), 12)
                 val powNonce = captcha.optString("pow_nonce")
                 val powToken = captcha.optString("pow_token")
                 if (powNonce.isBlank() || powToken.isBlank()) error("desafío PoW incompleto")
-                val solution = solveBysePow(powNonce, captcha.optInt("pow_difficulty", -1)) ?: error("PoW agotó el tiempo")
+                val solution = solveBysePow(powNonce, captcha.optInt("pow_difficulty", -1))
+                    ?: error("PoW agotó el tiempo")
                 val verified = bysePostJson(prefix + "/captcha/verify", headers,
-                    JSONObject().put("pow_token", powToken).put("solution", solution).put("fingerprint", fingerprint), 15)
+                    JSONObject().put("pow_token", powToken).put("solution", solution)
+                        .put("fingerprint", fingerprint), 15)
                 captchaToken = verified.optString("token")
                 if (captchaToken.isBlank()) error("verificación CAPTCHA sin token")
             }
-            val playbackHeaders = headers + if (captchaToken.isBlank()) emptyMap() else mapOf("X-Captcha-Token" to captchaToken)
+            val playbackHeaders = headers +
+                if (captchaToken.isBlank()) emptyMap() else mapOf("X-Captcha-Token" to captchaToken)
             val playback = bysePostJson(prefix + "/playback", playbackHeaders,
-                if (settings.optBoolean("captcha_required", false)) JSONObject().put("fingerprint", fingerprint) else JSONObject(), 20)
+                JSONObject().put("fingerprint", fingerprint), 20)
             var sources = playback.optJSONArray("sources")
             if (sources == null) {
                 val encrypted = playback.optJSONObject("playback")
@@ -1373,57 +1367,101 @@ class AnimESProvider : MainAPI() {
                     val cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
                     cipher.init(javax.crypto.Cipher.DECRYPT_MODE, javax.crypto.spec.SecretKeySpec(key, "AES"),
                         javax.crypto.spec.GCMParameterSpec(128, byseB64Decode(encrypted.optString("iv"))))
-                    sources = JSONObject(String(cipher.doFinal(byseB64Decode(encrypted.optString("payload"))), Charsets.UTF_8)).optJSONArray("sources")
+                    sources = JSONObject(String(cipher.doFinal(byseB64Decode(encrypted.optString("payload"))), Charsets.UTF_8))
+                        .optJSONArray("sources")
                 }
             }
             if (sources == null || sources.length() == 0) error("playback sin fuentes")
             val choices = (0 until sources.length()).mapNotNull { i ->
                 val item = sources.optJSONObject(i) ?: return@mapNotNull null
                 val url = item.optString("url").trim()
-                if (url.isBlank()) null else Pair(item.optString("label", item.optString("name", "Bysekoze")), url)
-            }.sortedByDescending { Regex("""(\d{3,4})\s*[pP]?""").find(it.first)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0 }
+                if (url.isBlank()) null else Triple(
+                    item.optString("label", item.optString("name", "Bysekoze")),
+                    url,
+                    item.optInt("height", 0)
+                )
+            }.sortedByDescending { it.third.takeIf { h -> h > 0 }
+                ?: QUALITY_LABEL_REGEX.find(it.first)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0 }
             val chosen = choices.firstOrNull { it.second.startsWith("http", true) } ?: choices.firstOrNull()
                 ?: error("fuentes sin URL")
             val streamUrl = URI(origin).resolve(chosen.second).toString()
-            val streamHeaders = mapOf(
-                "User-Agent" to byseUa, "Referer" to pageUrl, "Origin" to origin,
-                "X-Embed-Origin" to "https://mytsumi.com", "X-Embed-Referer" to "https://mytsumi.com/",
-                "X-Embed-Parent" to embed
-            )
-            val isHls = Regex("""\.m3u8(?:$|[?#])""", RegexOption.IGNORE_CASE).containsMatchIn(streamUrl)
-            val isDash = Regex("""\.mpd(?:$|[?#])""", RegexOption.IGNORE_CASE).containsMatchIn(streamUrl)
+            val streamHeaders = headers
+            val isHls = HLS_URL_REGEX.containsMatchIn(streamUrl)
+            val isDash = DASH_URL_REGEX.containsMatchIn(streamUrl)
             var actualQuality = getQualityFromName(chosen.first)
+            if (actualQuality <= 0 && chosen.third > 0) actualQuality = chosen.third
             if (isHls) {
-                try {
-                    val manifest = app.get(streamUrl, headers = streamHeaders, timeout = 8)
-                    val heights = Regex("""RESOLUTION=\d+x(\d+)""", RegexOption.IGNORE_CASE)
-                        .findAll(manifest.text).mapNotNull { it.groupValues.getOrNull(1)?.toIntOrNull() }.toList()
-                    if (heights.isNotEmpty()) actualQuality = heights.maxOrNull() ?: actualQuality
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (_: Exception) {
-                    if (actualQuality > 720) actualQuality = Qualities.Unknown.value
-                }
+                val heights = manifestHeights(streamUrl, streamHeaders)
+                if (heights.isNotEmpty()) actualQuality = heights.maxOrNull() ?: actualQuality
             }
-            val qualityLabel = if (actualQuality >= 2160) "2160p" else if (actualQuality >= 1440) "1440p"
-                else if (actualQuality >= 1080) "1080p" else if (actualQuality >= 720) "720p"
-                else if (actualQuality >= 480) "480p" else if (actualQuality >= 360) "360p" else "Auto"
+            val qualityLabel = qualityLabelOf(actualQuality)
             sink.emit(newExtractorLink(
                 source = name,
-                name = "Bysekoze · " + qualityLabel,
+                name = "Byse · " + qualityLabel,
                 url = streamUrl,
                 type = if (isHls || isDash) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
             ) {
                 referer = pageUrl
                 quality = actualQuality
                 this.headers = streamHeaders
-            }, TAG_ANIMEYT)
-            log("Byse resuelto host=" + URI(streamUrl).host)
+            }, tag)
+            log("Byse resuelto host=" + URI(streamUrl).host + " calidad=" + qualityLabel)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             log("Byse resolver ERROR " + input.host + ": " + e.javaClass.simpleName + ": " + e.message)
         }
+    }
+
+    private fun qualityLabelOf(quality: Int): String = when {
+        quality >= 2160 -> "2160p"
+        quality >= 1440 -> "1440p"
+        quality >= 1080 -> "1080p"
+        quality >= 720 -> "720p"
+        quality >= 480 -> "480p"
+        quality >= 360 -> "360p"
+        else -> "Auto"
+    }
+
+    /** Lee las resoluciones de un máster HLS (una sola request, sin coste si falla). */
+    private suspend fun manifestHeights(url: String, headers: Map<String, String>): List<Int> =
+        try {
+            RESOLUTION_REGEX.findAll(app.get(url, headers = headers, timeout = 6).text)
+                .mapNotNull { it.groupValues.getOrNull(1)?.toIntOrNull() }.toList()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            emptyList()
+        }
+
+    /** Resuelve el reproductor HLS de Zilla Networks a una playlist reproducible. */
+    private suspend fun resolveZillaHls(embed: String, sourcePage: String, sink: LinkSink, tag: String) {
+        val id = ZILLA_PLAY_REGEX.find(embed)?.groupValues?.getOrNull(1) ?: return
+        val playlistUrl = "$ZILLA_ORIGIN/m3u8/$id"
+        // Cloudflare exige Sec-Fetch-Site: same-origin para los segmentos (.html que en
+        // realidad son fMP4). Sin este header el reproductor da 403.
+        val headers = mapOf(
+            "User-Agent" to UA,
+            "Referer" to "$ZILLA_ORIGIN/",
+            "Origin" to ZILLA_ORIGIN,
+            "Sec-Fetch-Site" to "same-origin",
+            "Sec-Fetch-Mode" to "cors",
+            "Sec-Fetch-Dest" to "empty",
+            "Accept" to "*/*"
+        )
+        val heights = manifestHeights(playlistUrl, headers)
+        val quality = heights.maxOrNull() ?: Qualities.Unknown.value
+        sink.emit(newExtractorLink(
+            source = name,
+            name = "HLS · " + qualityLabelOf(quality),
+            url = playlistUrl,
+            type = ExtractorLinkType.M3U8
+        ) {
+            referer = sourcePage
+            this.quality = quality
+            this.headers = headers
+        }, tag)
+        log("Zilla HLS resuelto id=$id calidad=" + qualityLabelOf(quality))
     }
 
     private suspend fun resolveOkRu(
@@ -1809,20 +1847,28 @@ class AnimESProvider : MainAPI() {
                         resolveOkRu(candidate, sourcePage, sink, subtitleCallback)
                     }
                     runCatching { URI(candidate).host.orEmpty().lowercase().removePrefix("www.") }.getOrDefault("")
-                        .let { it.contains("bysekoze.com") || it.contains("bysesukior.com") || it == "n1mwq.org" || it.endsWith(".n1mwq.org") } -> {
-                        resolveBysekoze(candidate, sourcePage, sink)
+                        .let { it == "zilla-networks.com" || it.endsWith(".zilla-networks.com") } -> {
+                        withTimeoutOrNull(EXTRACTOR_TIMEOUT_MS) {
+                            resolveZillaHls(candidate, sourcePage, sink, TAG_ANIMEYT)
+                        }
+                    }
+                    runCatching { URI(candidate).host.orEmpty().lowercase().removePrefix("www.") }.getOrDefault("")
+                        .let { it.contains("byse") || it == "n1mwq.org" || it.endsWith(".n1mwq.org") } -> {
+                        withTimeoutOrNull(BYSE_TIMEOUT_MS) {
+                            resolveBysekoze(candidate, sourcePage, sink)
+                        }
                     }
                     candidate.contains("mega.nz/", true) || candidate.contains("mega.io/", true) -> {
                         if (parseMega(candidate) != null) emitMega(candidate, getQualityFromName(candidate), sink)
                         else runExtractor(candidate, listOf(sourcePage, "$mainUrl/", "https://mytsumi.com/").distinct(), TAG_ANIMEYT, sink, subtitleCallback)
                     }
-                    candidate.substringBefore("?").matches(Regex(""".*\.(?:m3u8|mp4|mpd|webm)$""", RegexOption.IGNORE_CASE)) -> {
+                    candidate.substringBefore("?").matches(DIRECT_MEDIA_REGEX) -> {
                         val providerName = when {
                             candidate.contains("archive.org", true) -> "Archive.org"
                             candidate.contains("mediafire.com", true) -> "MediaFire"
                             candidate.contains("ok.ru", true) -> "OK.ru"
                             candidate.contains("abyssplayer.com", true) -> "AbyssPlayer"
-                            candidate.contains("bysekoze", true) || candidate.contains("bysesukior", true) -> "Byse"
+                            candidate.contains("byse", true) || candidate.contains("n1mwq.org", true) -> "Byse"
                             candidate.contains("fireload.com", true) -> "Fireload"
                             candidate.contains("mega.nz", true) || candidate.contains("mega.io", true) -> "MEGA"
                             else -> runCatching { URI(candidate).host.orEmpty().removePrefix("www.") }
@@ -2015,19 +2061,16 @@ class AnimESProvider : MainAPI() {
         fun addServer(server: String, value: String, language: String) {
             val url = normalizeServerUrl(value)
             if (!url.startsWith("http://", true) && !url.startsWith("https://", true)) return
-            if (url.contains("animeav1.com", true) || url.contains("zilla-networks.com", true) ||
+            // zilla-networks.com es el servidor HLS real: antes se descartaba por error.
+            if (url.contains("animeav1.com", true) ||
                 url.contains("google", true) && url.contains("analytics", true)) return
             servers += Triple(server.trim(), url, language)
         }
         // Hay versiones del reproductor que serializan los servidores como SUB: { HLS: "url" }
         // en lugar de SUB: [{ server: "HLS", url: "..." }]. Leer también esos pares clave/URL.
-        val namedUrl = Regex(
-            """["']?(HLS|UPNShare|Voe|Byse|Mega|MP4Upload|Archive\.org|OK\.ru|Bysekoze|AbyssPlayer)["']?\s*:\s*["'](https?:\\?/\\?/[^"']+|//[^"']+)["']""",
-            RegexOption.IGNORE_CASE
-        )
         for (languageMatch in AV_LANGUAGE_BLOCK.findAll(embeds)) {
             val language = if (languageMatch.groupValues[1].equals("SUB", true)) "SUB" else "LAT"
-            for (match in namedUrl.findAll(languageMatch.groupValues[2])) {
+            for (match in AV_NAMED_URL.findAll(languageMatch.groupValues[2])) {
                 addServer(match.groupValues[1], match.groupValues[2], language)
             }
         }
@@ -2035,7 +2078,7 @@ class AnimESProvider : MainAPI() {
         // Algunas fichas (como Shiguang Dailiren III) exponen los botones del reproductor
         // fuera de los arrays SUB/DUB, o dentro de un objeto con estructura distinta.
         // Leer los pares nombre/URL globalmente y deducir el idioma por el bloque precedente.
-        for (match in namedUrl.findAll(embeds)) {
+        for (match in AV_NAMED_URL.findAll(embeds)) {
             val before = embeds.substring(0, match.range.first)
             val dubAt = before.lastIndexOf("DUB", ignoreCase = true)
             val subAt = before.lastIndexOf("SUB", ignoreCase = true)
@@ -2049,14 +2092,14 @@ class AnimESProvider : MainAPI() {
                 val rawUrl = match.groupValues[2].replace("\\/", "/").replace("\\u0026", "&", true)
                 servers += Triple(match.groupValues[1], rawUrl, language)
             }
-            for (obj in Regex("""\{[^{}]{0,1800}\}""", RegexOption.DOT_MATCHES_ALL).findAll(block)) {
+            for (obj in AV_OBJECT.findAll(block)) {
                 val server = AV_SERVER_FIELD.find(obj.value)?.groupValues?.get(1) ?: continue
                 val rawUrl = AV_URL_FIELD.find(obj.value)?.groupValues?.get(1) ?: continue
                 addServer(server, rawUrl, language)
             }
         }
         if (servers.isEmpty()) {
-            for (obj in Regex("""\{[^{}]{0,1800}\}""", RegexOption.DOT_MATCHES_ALL).findAll(embeds)) {
+            for (obj in AV_OBJECT.findAll(embeds)) {
                 val server = AV_SERVER_FIELD.find(obj.value)?.groupValues?.get(1) ?: continue
                 val rawUrl = AV_URL_FIELD.find(obj.value)?.groupValues?.get(1) ?: continue
                 val dubAt = embeds.lastIndexOf("DUB", obj.range.first, true)
@@ -2076,12 +2119,12 @@ class AnimESProvider : MainAPI() {
             val normalized = server.lowercase()
             return when {
                 normalized.contains("byse") ||
-                    url.contains("bysekoze", true) ||
-                    url.contains("bysesukior", true) ||
+                    url.contains("byse", true) ||
                     url.contains("n1mwq.org", true) -> 0
-                normalized == "upnshare" -> 1
-                normalized.contains("voe") -> 2
-                else -> 3
+                normalized == "hls" || url.contains("zilla-networks.com", true) -> 1
+                normalized == "upnshare" -> 2
+                normalized.contains("voe") -> 3
+                else -> 4
             }
         }
 
@@ -2090,18 +2133,29 @@ class AnimESProvider : MainAPI() {
         }
         log("AVDBG SERVER_ORDER " + orderedServers.joinToString(" -> ") { it.first })
 
-        val resolvedGroups = coroutineScope {
+        coroutineScope {
             orderedServers
                 .map { (server, rawUrl, language) ->
                     async {
-                        val collected = ConcurrentLinkedQueue<ExtractorLink>()
-                        val sourceSink = LinkSink { link -> collected.add(link) }
                         val animeAvTag = TAG_ANIMEAV + " · " + language
                         safely("AnimeAV " + language + " " + server) {
-                            when (server.lowercase()) {
-                                "upnshare" ->
+                            when {
+                                server.equals("upnshare", true) ->
                                     withTimeoutOrNull(EXTRACTOR_TIMEOUT_MS) {
-                                        loadUpnShare(rawUrl, sourceSink, animeAvTag)
+                                        loadUpnShare(rawUrl, sink, animeAvTag)
+                                    }
+
+                                // El HLS de AnimeAV vive en zilla-networks: CloudStream no tiene
+                                // extractor para ese player, así que lo resolvemos directamente.
+                                server.equals("hls", true) || rawUrl.contains("zilla-networks.com", true) ->
+                                    withTimeoutOrNull(EXTRACTOR_TIMEOUT_MS) {
+                                        resolveZillaHls(rawUrl, "$AV_BASE/media/$animeSlug/$episodeNumber", sink, animeAvTag)
+                                    }
+
+                                server.contains("byse", true) || rawUrl.contains("byse", true) ||
+                                    rawUrl.contains("n1mwq.org", true) ->
+                                    withTimeoutOrNull(BYSE_TIMEOUT_MS) {
+                                        resolveBysekoze(rawUrl, "$AV_BASE/media/$animeSlug/$episodeNumber", sink, animeAvTag)
                                     }
 
                                 else ->
@@ -2110,21 +2164,18 @@ class AnimESProvider : MainAPI() {
                                         url = rawUrl,
                                         referers = listOf(AV_BASE + "/", AV_BASE + "/media/" + animeSlug + "/" + episodeNumber),
                                         tag = animeAvTag,
-                                        sink = sourceSink,
+                                        sink = sink,
                                         subtitleCallback = subtitleCallback
                                     )
                             }
                         }
-                        collected.toList()
                     }
                 }
                 .awaitAll()
         }
 
-        // awaitAll conserva el orden de entrada, aunque los extractores terminen en otro orden.
-        for (group in resolvedGroups) {
-            for (link in group) sink.emit(link, null)
-        }
+        // Cada fuente publica su enlace en cuanto lo resuelve: no hay que esperar al
+        // CAPTCHA PoW de Byse para ver HLS/Voe/MP4Upload.
         log("AVDBG SOURCES_DONE links=" + sink.count + " slug=" + animeSlug + " episode=" + episodeNumber)
     }
 
