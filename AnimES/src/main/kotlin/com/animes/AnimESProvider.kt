@@ -495,11 +495,8 @@ class AnimESProvider : MainAPI() {
                 poster.contains("missing", true) || poster.contains("no-thumbnail", true)
         }
 
-        // El home solo necesita las miniaturas visibles. Recuperar todas las fichas
-        // hacía que abrir el plugin esperara varias tandas de peticiones.
         val targets = items.filter { needsPoster(it) || sourceBase == AV_BASE }
             .distinctBy { it.url }
-            .take(12)
         val recovered = ConcurrentHashMap<String, String>()
         val headers = if (sourceBase == AV_BASE) {
             mapOf("User-Agent" to UA, "Accept-Language" to "es-ES,es;q=0.9", "Referer" to "$AV_BASE/")
@@ -511,7 +508,7 @@ class AnimESProvider : MainAPI() {
             coroutineScope {
                 batch.map { item -> async {
                     try {
-                        val html = withTimeoutOrNull(4500) { app.get(item.url, headers = headers).text } ?: ""
+                        val html = withTimeoutOrNull(3500) { app.get(item.url, headers = headers).text } ?: ""
                         val poster = extractPosterFromHtml(html, item.url)
                         if (!poster.isNullOrBlank()) recovered[item.url] = poster
                     } catch (e: CancellationException) {
@@ -838,10 +835,13 @@ class AnimESProvider : MainAPI() {
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         if (request.name == SECTION_RECENT_AV) {
+            // Este bloque es una lista cerrada: sin hasNext=false CloudStream pedía la
+            // página 2 y volvía a recibir los mismos episodios en bucle.
+            if (page > 1) return newHomePageResponse(request.name, emptyList<SearchResponse>(), false)
             val now = System.currentTimeMillis()
             val cached = recentAvCacheItems
             if (cached.isNotEmpty() && now - recentAvCacheAt < HOME_CACHE_MS) {
-                return newHomePageResponse(request.name, cached)
+                return newHomePageResponse(request.name, cached, false)
             }
 
             val html = try {
@@ -860,14 +860,15 @@ class AnimESProvider : MainAPI() {
                 recentAvCacheItems = items
                 recentAvCacheAt = now
             }
-            return newHomePageResponse(request.name, items)
+            return newHomePageResponse(request.name, items, false)
         }
 
         if (request.name == SECTION_RECENT_YT) {
+            if (page > 1) return newHomePageResponse(request.name, emptyList<SearchResponse>(), false)
             val now = System.currentTimeMillis()
             val cached = recentYtCacheItems
             if (cached.isNotEmpty() && now - recentYtCacheAt < HOME_CACHE_MS) {
-                return newHomePageResponse(request.name, cached)
+                return newHomePageResponse(request.name, cached, false)
             }
 
             val html = try { app.get("$mainUrl/", headers = apiHeaders).text } catch (_: Exception) { "" }
@@ -877,7 +878,7 @@ class AnimESProvider : MainAPI() {
                 recentYtCacheItems = items
                 recentYtCacheAt = now
             }
-            return newHomePageResponse(request.name, items)
+            return newHomePageResponse(request.name, items, false)
         }
         val url = when (request.name) {
             SECTION_RESUB -> if (page <= 1) "$mainUrl/tag/resubido/" else "$mainUrl/tag/resubido/page/$page/"
