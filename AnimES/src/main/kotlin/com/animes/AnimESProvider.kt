@@ -495,8 +495,11 @@ class AnimESProvider : MainAPI() {
                 poster.contains("missing", true) || poster.contains("no-thumbnail", true)
         }
 
+        // El home solo necesita las miniaturas visibles. Recuperar todas las fichas
+        // hacía que abrir el plugin esperara varias tandas de peticiones.
         val targets = items.filter { needsPoster(it) || sourceBase == AV_BASE }
             .distinctBy { it.url }
+            .take(12)
         val recovered = ConcurrentHashMap<String, String>()
         val headers = if (sourceBase == AV_BASE) {
             mapOf("User-Agent" to UA, "Accept-Language" to "es-ES,es;q=0.9", "Referer" to "$AV_BASE/")
@@ -504,7 +507,7 @@ class AnimESProvider : MainAPI() {
 
         // No pedir la misma ficha una vez por episodio. Limitar concurrencia evita que
         // el sitio bloquee las peticiones cuando se publican varios capítulos juntos.
-        for (batch in targets.chunked(5)) {
+        for (batch in targets.chunked(8)) {
             coroutineScope {
                 batch.map { item -> async {
                     try {
@@ -1385,7 +1388,14 @@ class AnimESProvider : MainAPI() {
             val chosen = choices.firstOrNull { it.second.startsWith("http", true) } ?: choices.firstOrNull()
                 ?: error("fuentes sin URL")
             val streamUrl = URI(origin).resolve(chosen.second).toString()
-            val streamHeaders = headers
+            // El reproductor del sitio no envía las cabeceras X-Embed-* al CDN. Mandarlas
+            // desde CloudStream puede alterar el comportamiento del player en segmentos
+            // TS con Range; dejamos solo lo que el navegador enviaría.
+            val streamHeaders = mapOf(
+                "User-Agent" to byseUa,
+                "Referer" to pageUrl,
+                "Accept" to "*/*"
+            )
             val isHls = HLS_URL_REGEX.containsMatchIn(streamUrl)
             val isDash = DASH_URL_REGEX.containsMatchIn(streamUrl)
             var actualQuality = getQualityFromName(chosen.first)
@@ -1449,11 +1459,13 @@ class AnimESProvider : MainAPI() {
             "Sec-Fetch-Dest" to "empty",
             "Accept" to "*/*"
         )
-        val heights = manifestHeights(playlistUrl, headers)
-        val quality = heights.maxOrNull() ?: Qualities.Unknown.value
+        // La playlist de Zilla es una media playlist sin RESOLUTION, pero el init
+        // segment es 1920x1080. Qualities.Unknown vale 400 en CloudStream, que se
+        // mostraba erróneamente como 360p; declaramos la resolución real sin otra request.
+        val quality = Qualities.P1080.value
         sink.emit(newExtractorLink(
             source = name,
-            name = "HLS · " + qualityLabelOf(quality),
+            name = "HLS · 1080p",
             url = playlistUrl,
             type = ExtractorLinkType.M3U8
         ) {
@@ -1461,7 +1473,7 @@ class AnimESProvider : MainAPI() {
             this.quality = quality
             this.headers = headers
         }, tag)
-        log("Zilla HLS resuelto id=$id calidad=" + qualityLabelOf(quality))
+        log("Zilla HLS resuelto id=$id calidad=1080p")
     }
 
     private suspend fun resolveOkRu(
