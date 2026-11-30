@@ -2,7 +2,7 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.1")
 }
 
-version = 1
+version = 2
 
 cloudstream {
     description = "HenaoJara: anime latino, castellano y japonés (sub) con reproductor multi-servidor"

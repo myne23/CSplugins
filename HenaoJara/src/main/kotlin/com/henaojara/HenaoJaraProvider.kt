@@ -73,15 +73,18 @@ private const val WEB = "https://ww1.henaojara.net"
 private const val UA =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
-/** Máximo de enlaces que se emiten por episodio (para no tardar demasiado). */
-private const val MAX_LINKS = 3
+/**
+ * Tope de seguridad: el sitio suele listar entre 6 y 10 servidores. Se
+ * emiten todos los que respondan, no solo los primeros.
+ */
+private const val MAX_LINKS = 20
 
 /** Tiempo máximo aproximado resolviendo enlaces (ms). */
-private const val LINKS_BUDGET_MS = 22_000L
+private const val LINKS_BUDGET_MS = 45_000L
 
 /** Tiempo máximo para resolver un servidor normal y uno de Byse (ms). */
-private const val SERVER_TIMEOUT_MS = 11_000L
-private const val BYSE_TIMEOUT_MS = 18_000L
+private const val SERVER_TIMEOUT_MS = 18_000L
+private const val BYSE_TIMEOUT_MS = 30_000L
 
 private val HEADERS = mapOf(
     "User-Agent" to UA,
@@ -91,12 +94,13 @@ private val HEADERS = mapOf(
 
 /** Servidores que se intentan primero (los más estables en la app). */
 private val PRIORITY_HOSTS = listOf(
-    "filelions", "uqload", "mxdrop", "mixdrop", "voe.sx", "hgcloud",
-    "streamtape", "mp4upload", "doodstream", "byse"
+    "byse", "filelions", "vidhide", "streamwish", "uqload", "mxdrop",
+    "mixdrop", "voe.sx", "hgcloud", "streamtape", "mp4upload",
+    "dooodster", "doodstream"
 )
 
 /** Hosts que la app no sabe resolver o que no aportan nada. */
-private val IGNORED_HOSTS = listOf("savefiles")
+private val IGNORED_HOSTS = listOf("savefiles", "luluvdo", "lulustream")
 
 /** Hosts donde vale la pena buscar un .m3u8 a mano. */
 private val MANUAL_HOSTS = listOf(
@@ -113,6 +117,9 @@ private val BYSE_UA =
     "Mozilla/5.0 (Linux; Android 6.0.1; SM-G5510 Build/MMB29M) AppleWebKit/537.36 " +
         "(KHTML, like Gecko) Chrome/59.0.3071.125 Mobile Safari/537.36 SamsungBrowser/7.2"
 
+/** Resoluciones declaradas en un máster HLS (`RESOLUTION=1920x1080`). */
+private val RESOLUTION_REGEX = Regex("""RESOLUTION=\d+x(\d+)""", RegexOption.IGNORE_CASE)
+
 /** Límites globales para no saturar el teléfono al abrir muchas fuentes. */
 private val SERVER_GATE = Semaphore(6)
 private val BYSE_GATE = Semaphore(1)
@@ -128,6 +135,34 @@ private fun hostOf(url: String): String = try {
     java.net.URI(url.trim()).host ?: url.substringAfter("://").substringBefore('/')
 } catch (e: Exception) {
     url.substringAfter("://").substringBefore('/')
+}
+
+private fun qualityLabelOf(quality: Int): String = when {
+    quality >= 2160 -> "2160p"
+    quality >= 1440 -> "1440p"
+    quality >= 1080 -> "1080p"
+    quality >= 720 -> "720p"
+    quality >= 480 -> "480p"
+    quality >= 360 -> "360p"
+    else -> "Auto"
+}
+
+/**
+ * Lee las resoluciones reales de un máster HLS. Algunos servidores (Byse)
+ * declaran 1080p en sus datos pero sirven un máster de 720p; así la app
+ * muestra la calidad que de verdad se reproduce.
+ */
+private suspend fun manifestHeights(
+    url: String,
+    headers: Map<String, String>
+): List<Int> = try {
+    RESOLUTION_REGEX.findAll(app.get(url, headers = headers, timeout = 6).text)
+        .mapNotNull { it.groupValues.getOrNull(1)?.toIntOrNull() }
+        .toList()
+} catch (e: CancellationException) {
+    throw e
+} catch (e: Exception) {
+    emptyList()
 }
 
 /** Convierte una URL relativa de HenaoJara (`./anime/x`) en absoluta. */
@@ -726,14 +761,14 @@ class HenaoJaraProvider : MainAPI() {
                         }
                     }
 
-                    val usedServices = HashSet<String>()
                     var count = 0
                     var pending = jobs.size
                     while (pending > 0 && count < MAX_LINKS) {
                         val result = channel.receive()
                         pending--
                         if (result == null) continue
-                        if (!usedServices.add(result.service)) continue
+                        // Solo se evita repetir la misma URL: dos mirrors del
+                        // mismo servicio con URLs distintas sí se muestran.
                         if (!emitted.add(result.link.url)) continue
                         emit(result.link)
                         count++
@@ -1456,7 +1491,7 @@ class HenaoJaraProvider : MainAPI() {
                 val height = item.optInt("height", 0).takeIf { it in 144..4320 }
                     ?: Regex("""(\d{3,4})\s*[pP]?""")
                         .find(sourceLabel)?.groupValues?.getOrNull(1)?.toIntOrNull()
-                    ?: Qualities.Unknown.value
+                    ?: 0
                 Triple(sourceLabel, url, height)
             }.sortedByDescending { it.third }
             val chosen = choices.firstOrNull { it.second.startsWith("http", true) }
@@ -1464,13 +1499,12 @@ class HenaoJaraProvider : MainAPI() {
                 ?: error("fuentes sin URL")
 
             val streamUrl = URI(origin).resolve(chosen.second).toString()
+            // El CDN de Byse solo espera lo que enviaría el navegador; las
+            // cabeceras X-Embed-* que agregaba la app podían romper segmentos.
             val streamHeaders = mapOf(
                 "User-Agent" to BYSE_UA,
                 "Referer" to pageUrl,
-                "Origin" to origin,
-                "X-Embed-Origin" to "https://mytsumi.com",
-                "X-Embed-Referer" to "https://mytsumi.com/",
-                "X-Embed-Parent" to embed
+                "Accept" to "*/*"
             )
             val isHls = Regex(
                 """\.m3u8(?:$|[?#])""",
@@ -1481,13 +1515,22 @@ class HenaoJaraProvider : MainAPI() {
                 RegexOption.IGNORE_CASE
             ).containsMatchIn(streamUrl)
 
+            var actualQuality = chosen.third
+            if (isHls) {
+                val heights = manifestHeights(streamUrl, streamHeaders)
+                if (heights.isNotEmpty()) {
+                    actualQuality = heights.maxOrNull() ?: actualQuality
+                }
+            }
+            val qualityLabel = qualityLabelOf(actualQuality)
+
             log {
-                "BYSE OK | $label | ${chosen.first} | calidad=${chosen.third} | " +
+                "BYSE OK | $label | ${chosen.first} | calidad=$qualityLabel | " +
                     short(streamUrl)
             }
             return newExtractorLink(
                 source = "HenaoJara",
-                name = "HenaoJara · $label · Byse",
+                name = "HenaoJara · $label · Byse · $qualityLabel",
                 url = streamUrl,
                 type = when {
                     isHls -> ExtractorLinkType.M3U8
@@ -1496,7 +1539,7 @@ class HenaoJaraProvider : MainAPI() {
                 }
             ) {
                 this.referer = pageUrl
-                quality = chosen.third
+                quality = if (actualQuality > 0) actualQuality else Qualities.Unknown.value
                 this.headers = streamHeaders
             }
         } catch (e: CancellationException) {
