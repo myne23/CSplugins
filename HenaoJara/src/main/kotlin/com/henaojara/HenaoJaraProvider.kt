@@ -1,4 +1,4 @@
-package com.animejara
+package com.henaojara
 
 import android.util.Log
 import com.lagradost.cloudstream3.DubStatus
@@ -8,12 +8,10 @@ import com.lagradost.cloudstream3.HomePageResponse
 import com.lagradost.cloudstream3.LoadResponse
 import com.lagradost.cloudstream3.MainAPI
 import com.lagradost.cloudstream3.MainPageRequest
-import com.lagradost.cloudstream3.Score
 import com.lagradost.cloudstream3.SearchResponse
 import com.lagradost.cloudstream3.ShowStatus
 import com.lagradost.cloudstream3.SubtitleFile
 import com.lagradost.cloudstream3.TvType
-import com.lagradost.cloudstream3.addDate
 import com.lagradost.cloudstream3.addDubStatus
 import com.lagradost.cloudstream3.addEpisodes
 import com.lagradost.cloudstream3.app
@@ -42,38 +40,41 @@ import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.yield
 import java.net.URI
+import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.cancellation.CancellationException
 import org.json.JSONArray
 import org.json.JSONObject
+import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 
 /* ====================================================================
- * AnimeJara (animejara.com) - catálogo + reproducción
+ * HenaoJara (ww1.henaojara.net) - catálogo + reproducción
  *
- * El sitio es WordPress y no expone los anime por la API REST, así que
- * el catálogo se lee del HTML y el buscador usa admin-ajax.php.
+ * El catálogo es HTML normal. Cada ficha trae la lista de episodios en
+ * `var eps = [[numero, tieneImagen, codigo], ...]` y la página de cada
+ * episodio genera las opciones de reproducción con una petición POST a
+ * /hj. Esa respuesta trae las URLs de los servidores en hexadecimal
+ * dentro del atributo `encrypt` de cada <li>.
  *
- * La ficha de cada serie trae TEMPORADAS_DATA (JSON) con los episodios y
- * sus idiomas. Cada episodio/película embebe un reproductor de
- * streamhj.top que lista servidores externos. Los servidores se resuelven
- * en paralelo: FileLions/VidHide a mano (para elegir el hls4 que funciona),
- * Byse con su flujo de challenge/attest/PoW/AES-GCM, y el resto con los
- * extractores de CloudStream y un respaldo manual de .m3u8.
+ * Los servidores se resuelven en paralelo: FileLions/VidHide a mano
+ * (para elegir el hls4 que funciona), Byse con su flujo de
+ * challenge/attest/PoW/AES-GCM, y el resto con los extractores de
+ * CloudStream y un respaldo manual de .m3u8.
  * ==================================================================== */
 
 private const val DEBUG = true
-private const val TAG = "AnimeJara"
+private const val TAG = "HenaoJara"
 
-private const val WEB = "https://animejara.com"
+private const val WEB = "https://ww1.henaojara.net"
 private const val UA =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
-/** Máximo de enlaces que se emiten por idioma (para no tardar demasiado). */
-private const val MAX_LINKS_PER_LANGUAGE = 2
+/** Máximo de enlaces que se emiten por episodio (para no tardar demasiado). */
+private const val MAX_LINKS = 3
 
 /** Tiempo máximo aproximado resolviendo enlaces (ms). */
 private const val LINKS_BUDGET_MS = 22_000L
@@ -90,8 +91,8 @@ private val HEADERS = mapOf(
 
 /** Servidores que se intentan primero (los más estables en la app). */
 private val PRIORITY_HOSTS = listOf(
-    "filelions", "uqload", "mxdrop", "voe.sx", "hgcloud",
-    "streamtape", "mp4upload", "byse"
+    "filelions", "uqload", "mxdrop", "mixdrop", "voe.sx", "hgcloud",
+    "streamtape", "mp4upload", "doodstream", "byse"
 )
 
 /** Hosts que la app no sabe resolver o que no aportan nada. */
@@ -129,24 +130,29 @@ private fun hostOf(url: String): String = try {
     url.substringAfter("://").substringBefore('/')
 }
 
-private fun absolute(raw: String?): String? {
-    val value = raw?.trim().orEmpty()
-    if (value.isEmpty()) return null
-    return when {
-        value.startsWith("//") -> "https:$value"
-        value.startsWith("/") -> WEB + value
-        else -> value
-    }
-}
-
+/** Convierte una URL relativa de HenaoJara (`./anime/x`) en absoluta. */
 private fun absHref(raw: String): String {
     val href = raw.trim().substringBefore('#')
+    if (href.isEmpty()) return href
     return when {
         href.startsWith("http") -> href
         href.startsWith("//") -> "https:$href"
         href.startsWith("/") -> WEB + href
-        href.startsWith("?") -> "$WEB/catalogo/$href"
-        else -> href
+        href.startsWith("./") -> "$WEB/${href.removePrefix("./")}"
+        href.startsWith("?") -> "$WEB/animes$href"
+        else -> "$WEB/$href"
+    }
+}
+
+private fun absolute(raw: String?): String? {
+    val value = raw?.trim().orEmpty()
+    if (value.isEmpty() || value.startsWith("data:")) return null
+    return when {
+        value.startsWith("http") -> value
+        value.startsWith("//") -> "https:$value"
+        value.startsWith("/") -> WEB + value
+        value.startsWith("./") -> "$WEB/${value.removePrefix("./")}"
+        else -> "$WEB/$value"
     }
 }
 
@@ -155,36 +161,46 @@ private fun imageUrl(el: Element?): String? {
     if (el == null) return null
     for (attr in listOf("data-src", "data-lazy-src", "data-original", "src")) {
         val raw = el.attr(attr).trim()
-        if (raw.isNotEmpty() && !raw.startsWith("data:")) return absolute(raw)
+        if (raw.isEmpty() || raw.startsWith("data:")) continue
+        if (raw.contains("cdn/img/anime.png") || raw.contains("cdn/img/episode.png")) continue
+        return absolute(raw)
     }
     return null
 }
 
-private fun prettyLang(raw: String): String {
-    val value = raw.trim()
-    return when {
-        value.contains("LATINO", true) -> "Latino"
-        value.contains("CASTELLANO", true) -> "Castellano"
-        value.contains("JAPON", true) -> "Japonés (sub)"
-        value.contains("DUB", true) -> "Doblaje"
-        value.contains("SUB", true) -> "Subtitulado"
-        value.isEmpty() -> "Audio"
-        else -> value.lowercase().replaceFirstChar { it.uppercase() }
+/** true para las fichas de audio latino o castellano. */
+private fun isDubTitle(vararg values: String): Boolean = values.any { value ->
+    value.contains("latino", true) || value.contains("castellano", true) ||
+        value.contains("español", true) || value.contains("espanol", true)
+}
+
+private fun tvType(raw: String): TvType = when {
+    raw.contains("pel", true) || raw.contains("movie", true) -> TvType.AnimeMovie
+    raw.contains("ova", true) -> TvType.OVA
+    else -> TvType.Anime
+}
+
+/**
+ * Convierte una URL de episodio (`/ver/slug-12`, `/ver/slug-12-cod` o
+ * `/ver/slug-2-1` donde la ficha termina en número) en `/anime/slug`.
+ * Cuando se conoce el número de episodio se quita ese sufijo exacto.
+ */
+private fun seriesUrlFromWatch(url: String, episode: String? = null): String {
+    var path = url.substringAfter("/ver/", "").substringBefore('?').substringBefore('#')
+        .trimEnd('/')
+    if (path.isEmpty()) return url
+
+    // El sufijo "cod" del sitio no es un número (latino, castellano, etc.).
+    path = path.replace(Regex("""-[A-Za-z]+$"""), "")
+
+    val exact = episode?.trim()?.takeIf { it.isNotEmpty() }?.let { "-$it" }
+    if (exact != null && path.endsWith(exact)) {
+        path = path.dropLast(exact.length)
+    } else {
+        path = path.replace(Regex("""-\d+(?:\.\d+)?$"""), "")
     }
-}
 
-/** Idioma original (japonés) usado en las pestañas de subtitulado. */
-private fun isSubLanguage(raw: String): Boolean {
-    val value = raw.uppercase()
-    return value.contains("JAPON") || value.contains("JAP") ||
-        value.contains("SUB") || value.contains("ORIGINAL")
-}
-
-/** Idiomas de doblaje disponibles (latino, castellano o español). */
-private fun isDubLanguage(raw: String): Boolean {
-    val value = raw.uppercase()
-    return value.contains("LATINO") || value.contains("CASTELLANO") ||
-        value.contains("ESPANOL") || value.contains("ESPAÑOL") || value.contains("DUB")
+    return "$WEB/anime/$path"
 }
 
 /**
@@ -225,23 +241,32 @@ private fun extractJsonArray(html: String, vararg keys: String): String? {
     return null
 }
 
+/** Decodifica el atributo encrypt del listado de servidores. */
+private fun hexToAscii(hex: String): String? {
+    val clean = hex.trim()
+    if (clean.length < 2 || clean.length % 2 != 0) return null
+    if (clean.any { it !in '0'..'9' && it.lowercaseChar() !in 'a'..'f' }) return null
+    return try {
+        val bytes = ByteArray(clean.length / 2) { i ->
+            clean.substring(i * 2, i * 2 + 2).toInt(16).toByte()
+        }
+        String(bytes, Charsets.UTF_8)
+    } catch (e: Exception) {
+        null
+    }
+}
+
 // --------------------------------------------------------------------
 // Modelos internos
 // --------------------------------------------------------------------
 
-private data class JaraEpisode(
-    val season: Int,
-    val number: Int,
-    val rawNumber: String,
-    val title: String?,
-    val date: String?,
-    val languages: List<String>
-)
-
-private data class LanguageGroup(
-    val name: String,
-    val embeds: List<String>
-)
+private data class HenaoEpisode(
+    val number: String,
+    val numberInt: Int?,
+    val cod: String
+) {
+    val codPart: String get() = if (cod.isBlank()) "" else "-$cod"
+}
 
 private data class ServerCandidate(
     val name: String,
@@ -259,10 +284,10 @@ private data class ManualLink(
     val referer: String
 )
 
-class AnimeJaraProvider : MainAPI() {
+class HenaoJaraProvider : MainAPI() {
 
     override var mainUrl = WEB
-    override var name = "AnimeJara"
+    override var name = "HenaoJara"
     override var lang = "es"
 
     override val supportedTypes = setOf(
@@ -276,6 +301,8 @@ class AnimeJaraProvider : MainAPI() {
 
     override val mainPage = mainPageOf(
         "inicio" to "Inicio",
+        "animes" to "Animes",
+        "peliculas" to "Películas",
         "latino" to "Anime latino",
         "castellano" to "Anime castellano"
     )
@@ -289,7 +316,6 @@ class AnimeJaraProvider : MainAPI() {
             val headers = if (referer == null) HEADERS else HEADERS + mapOf("Referer" to referer)
             val response = app.get(url, headers = headers, timeout = 30L)
             if (response.code !in 200..299) {
-                // El sitio devuelve 404 en páginas de episodio que sí tienen contenido.
                 log { "GET | HTTP ${response.code} (se procesa igual) | ${short(url)}" }
             }
             response.document
@@ -315,40 +341,42 @@ class AnimeJaraProvider : MainAPI() {
             }
             return homePage()
         }
-
-        val idioma = when (request.data) {
-            "latino" -> "LATINO"
-            "castellano" -> "CASTELLANO"
-            else -> null
-        }
-        return catalogPage(page, request, idioma)
+        return catalogPage(page, request)
     }
 
     private suspend fun homePage(): HomePageResponse {
-        val doc = getDoc("$WEB/inicio")
+        val doc = getDoc("$WEB/")
         if (doc == null) {
-            log { "HOME FAIL | no se pudo leer /inicio" }
+            log { "HOME FAIL | no se pudo leer la portada" }
             return newHomePageResponse(emptyList(), hasNext = false)
         }
 
         val sections = ArrayList<HomePageList>()
 
-        val latest = doc.select("a.ep-card").mapNotNull { latestCard(it) }
+        // El primer bloque .ul.hm son los episodios recientes; el segundo
+        // son noticias de Somos Kudasai (enlaces externos, se descartan).
+        val latestSection = doc.select("div.ul.hm").firstOrNull()
+        val latest = latestSection?.select("article.li")
+            ?.mapNotNull { latestCard(it) }
+            .orEmpty()
         log { "HOME | ultimos episodios=${latest.size}" }
         if (latest.isNotEmpty()) {
             sections.add(HomePageList("Últimos episodios", latest))
         }
 
-        val seasons = doc.select("a.anime-card").mapNotNull { animeCard(it, null) }
-        log { "HOME | ultimas temporadas=${seasons.size}" }
-        if (seasons.isNotEmpty()) {
-            sections.add(HomePageList("Últimas temporadas", seasons))
+        val newSection = doc.select("div.ul.blq").firstOrNull()
+        val newItems = newSection?.select("article.li")
+            ?.mapNotNull { animeCard(it) }
+            .orEmpty()
+        log { "HOME | nuevos animes=${newItems.size}" }
+        if (newItems.isNotEmpty()) {
+            sections.add(HomePageList("Nuevos animes", newItems))
         }
 
-        val ranking = doc.select("#top-dia a.top-anime-item").mapNotNull { rankingCard(it) }
-        log { "HOME | ranking=${ranking.size}" }
-        if (ranking.isNotEmpty()) {
-            sections.add(HomePageList("Ranking de hoy", ranking))
+        val airing = doc.select("ul.list > li > a").mapNotNull { airingCard(it) }
+        log { "HOME | en emision=${airing.size}" }
+        if (airing.isNotEmpty()) {
+            sections.add(HomePageList("Animes en emisión", airing))
         }
 
         return newHomePageResponse(sections, hasNext = false)
@@ -356,399 +384,254 @@ class AnimeJaraProvider : MainAPI() {
 
     private suspend fun catalogPage(
         page: Int,
-        request: MainPageRequest,
-        idioma: String?
+        request: MainPageRequest
     ): HomePageResponse {
-        val url = buildString {
-            append("$WEB/catalogo/?")
-            if (!idioma.isNullOrBlank()) append("idioma=$idioma&")
-            if (page > 1) append("paged=$page")
-        }.trimEnd('&', '?')
-
+        val base = when (request.data) {
+            "animes" -> "$WEB/animes?tipo=anime"
+            "peliculas" -> "$WEB/animes?tipo=pelicula"
+            "latino" -> "$WEB/animes?genero=latino"
+            "castellano" -> "$WEB/animes?genero=castellano"
+            else -> "$WEB/animes"
+        }
+        val url = if (page > 1) "$base&pag=$page" else base
         val doc = getDoc(url)
         if (doc == null) {
             return newHomePageResponse(request.name, emptyList(), hasNext = false)
         }
 
-        val items = doc.select("a.anime-card").mapNotNull { animeCard(it, idioma) }
-        val hasNext = doc.select(".paginacion a[data-page]").any {
-            it.attr("data-page").trim().toIntOrNull() == page + 1
+        val items = doc.select("div.ul article.li").mapNotNull { animeCard(it) }
+        val hasNext = doc.select("ul.pag a").any { link ->
+            link.attr("href").contains("pag=${page + 1}") ||
+                link.text().trim() == (page + 1).toString()
         }
-        log { "CATALOGO | ${request.name} | pagina=$page | items=${items.size} | next=$hasNext" }
-        return newHomePageResponse(request.name, items, hasNext = hasNext && items.isNotEmpty())
+        log {
+            "CATALOGO | ${request.name} | pagina=$page | items=${items.size} | next=$hasNext"
+        }
+        return newHomePageResponse(
+            request.name,
+            items,
+            hasNext = hasNext && items.isNotEmpty()
+        )
     }
 
-    /** Tarjeta de "Últimos episodios". Enlaza a la serie y muestra el chip de idioma. */
+    /** Tarjeta de "Últimos episodios". Enlaza a la ficha de la serie. */
     private fun latestCard(el: Element): SearchResponse? {
-        val href = absHref(el.attr("href"))
-        if (href.isBlank()) return null
+        val link = el.selectFirst("h3.h a") ?: el.selectFirst("figure.i a")
+        val href = absHref(link?.attr("href").orEmpty())
+        if (!href.contains("/ver/")) return null
 
-        val title = el.selectFirst(".ep-name")?.text()?.trim().orEmpty()
-            .ifBlank { el.selectFirst(".ep-poster-wrap img")?.attr("alt")?.trim().orEmpty() }
+        val title = link?.text()?.trim().orEmpty()
+            .ifBlank { el.selectFirst("figure.i img")?.attr("alt")?.trim().orEmpty() }
         if (title.isBlank()) return null
 
-        val poster = imageUrl(el.selectFirst(".ep-poster-wrap img"))
-        val epTag = el.selectFirst(".ep-tag")?.text()?.trim().orEmpty()
-        val langText = el.select(".lang-tag").joinToString(" ") { it.text() }.uppercase()
-        val isMovie = href.contains("/movie/")
-        val epNumber = Regex("""(?i)(\d+)x(\d+)""").find(epTag)?.groupValues?.get(2)?.toIntOrNull()
-            ?: Regex("""-(\d+)x(\d+)/?$""").find(href)?.groupValues?.get(2)?.toIntOrNull()
+        val poster = imageUrl(el.selectFirst("figure.i img"))
+        val epText = el.selectFirst("b.e")?.text()?.trim().orEmpty()
+        val epNumberText = Regex("""(\d+)""").find(epText)?.groupValues?.get(1)
+        val epNumber = epNumberText?.toIntOrNull()
+        val seriesUrl = seriesUrlFromWatch(href, epNumberText)
+        val dub = isDubTitle(title, seriesUrl)
 
-        val seriesUrl = if (isMovie) {
-            href
-        } else {
-            val m = Regex("""/episode/(.+?)-\d+x\d+/?$""").find(href)
-            if (m != null) "$WEB/anime/${m.groupValues[1]}" else href
-        }
-
-        val display = if (epTag.isNotBlank() && !epTag.equals("PELICULA", true)) {
-            "$title · $epTag"
-        } else {
-            title
-        }
-
-        if (isMovie) {
-            return newMovieSearchResponse(display, seriesUrl, TvType.AnimeMovie) {
-                posterUrl = poster
-            }
-        }
-
-        return newAnimeSearchResponse(display, seriesUrl, TvType.Anime) {
+        return newAnimeSearchResponse(title, seriesUrl, TvType.Anime) {
             posterUrl = poster
-            if (langText.contains("SUB") || langText.contains("JAPON")) {
-                addDubStatus(DubStatus.Subbed, epNumber)
-            }
-            if (langText.contains("LATINO") || langText.contains("CASTELLANO") || langText.contains("DUB")) {
-                addDubStatus(DubStatus.Dubbed, epNumber)
-            }
+            addDubStatus(if (dub) DubStatus.Dubbed else DubStatus.Subbed, epNumber)
         }
     }
 
-    /** Tarjeta de serie/película (casa, catálogo y ranking). */
-    private fun animeCard(el: Element, languageHint: String?): SearchResponse? {
-        val href = absHref(el.attr("href"))
-        if (href.isBlank()) return null
+    /** Tarjeta de serie/película (home, catálogo y buscador). */
+    private fun animeCard(el: Element): SearchResponse? {
+        val link = el.selectFirst("h3.h a") ?: el.selectFirst("figure.i a")
+        val href = absHref(link?.attr("href").orEmpty())
+        if (!href.contains("/anime/")) return null
 
-        // En el catálogo el primer <img> del bloque es la bandera de idioma
-        // (.card-langs). La portada real está en .card-poster; en el home
-        // viene dentro de .card-inner.
-        val posterEl = el.selectFirst("img.card-poster")
-            ?: el.selectFirst(".card-poster-wrapper img")
-            ?: el.selectFirst(".card-inner img")
-            ?: el.selectFirst("img")
-        val title = el.selectFirst("h3.card-title")?.text()?.trim().orEmpty()
-            .ifBlank { posterEl?.attr("alt")?.trim().orEmpty() }
+        val title = link?.text()?.trim().orEmpty()
+            .ifBlank { el.selectFirst("figure.i img")?.attr("alt")?.trim().orEmpty() }
         if (title.isBlank()) return null
 
-        val poster = imageUrl(posterEl)
-        val rating = el.selectFirst(".badge-rating")?.text()
-            ?.replace("★", "")?.trim()?.toDoubleOrNull()
-        val badge = el.selectFirst(".badge-season")?.text()?.trim().orEmpty()
-        val isMovie = href.contains("/movie/") || badge.contains("PELICULA", true)
-        val scoreValue = rating?.let { Score.from10(it * 2.0) }
+        val poster = imageUrl(el.selectFirst("figure.i img"))
+        val typeText = el.selectFirst("figure.i b.t")?.text()?.trim().orEmpty()
+        val type = tvType(typeText)
+        val dub = isDubTitle(title, href)
 
-        // Las banderas del catálogo indican los idiomas disponibles aunque
-        // la pestaña no los diga (por ejemplo, un anime con latino y japonés).
-        val flagLangs = el.select(".card-langs img").mapNotNull {
-            it.attr("alt").trim().uppercase().takeIf { value -> value.isNotEmpty() }
-        }
-        val langs = (flagLangs + listOfNotNull(languageHint?.uppercase())).distinct()
-        val hasSub = langs.any { it.contains("JAPON") || it.contains("SUB") }
-        val hasDub = langs.any {
-            it.contains("LATINO") || it.contains("CASTELLANO") || it.contains("DUB")
-        }
-
-        if (isMovie) {
-            return newMovieSearchResponse(title, href, TvType.AnimeMovie) {
+        if (type == TvType.AnimeMovie) {
+            return newMovieSearchResponse(title, href, type) {
                 posterUrl = poster
-                this.score = scoreValue
             }
         }
 
-        return newAnimeSearchResponse(title, href, TvType.Anime) {
+        return newAnimeSearchResponse(title, href, type) {
             posterUrl = poster
-            this.score = scoreValue
-            if (hasSub) addDubStatus(DubStatus.Subbed)
-            if (hasDub) addDubStatus(DubStatus.Dubbed)
+            addDubStatus(if (dub) DubStatus.Dubbed else DubStatus.Subbed)
         }
     }
 
-    private fun rankingCard(el: Element): SearchResponse? {
-        val href = absHref(el.attr("href"))
-        if (href.isBlank()) return null
+    /** Fila de "Animes en emisión" (ul.list, sin póster). */
+    private fun airingCard(a: Element): SearchResponse? {
+        val href = absHref(a.attr("href"))
+        if (!href.contains("/anime/")) return null
 
-        val title = el.selectFirst(".top-title")?.text()?.trim().orEmpty()
-            .ifBlank { el.selectFirst("img")?.attr("alt")?.trim().orEmpty() }
+        val typeText = a.selectFirst("i")?.text()?.trim().orEmpty()
+        val title = a.text().removeSuffix(typeText).trim()
         if (title.isBlank()) return null
 
-        val poster = imageUrl(el.selectFirst(".top-img"))
-        val rating = el.selectFirst(".top-rating")?.text()
-            ?.replace("★", "")?.replace("☆", "")?.trim()?.toDoubleOrNull()
-        val scoreValue = rating?.let { Score.from10(it * 2.0) }
-        val isMovie = href.contains("/movie/")
+        val slug = href.substringAfter("/anime/").substringBefore('/').substringBefore('?')
+        val poster = if (slug.isBlank()) null else "$WEB/cdn/img/anime/$slug.webp"
+        val type = tvType(typeText)
+        val dub = isDubTitle(title, href)
 
-        if (isMovie) {
-            return newMovieSearchResponse(title, href, TvType.AnimeMovie) {
+        if (type == TvType.AnimeMovie) {
+            return newMovieSearchResponse(title, href, type) {
                 posterUrl = poster
-                this.score = scoreValue
             }
         }
 
-        return newAnimeSearchResponse(title, href, TvType.Anime) {
+        return newAnimeSearchResponse(title, href, type) {
             posterUrl = poster
-            this.score = scoreValue
+            addDubStatus(if (dub) DubStatus.Dubbed else DubStatus.Subbed)
         }
     }
 
     /* ------------------------------------------------------------
-     * Buscador (admin-ajax.php)
+     * Buscador
      * ------------------------------------------------------------ */
 
     override suspend fun search(query: String): List<SearchResponse>? {
         val clean = query.trim()
         if (clean.isEmpty()) return emptyList()
 
-        return try {
-            val response = app.post(
-                "$WEB/wp-admin/admin-ajax.php",
-                headers = HEADERS + mapOf(
-                    "X-Requested-With" to "XMLHttpRequest",
-                    "Referer" to "$WEB/inicio",
-                    "Origin" to WEB
-                ),
-                data = mapOf("action" to "live_search", "s" to clean),
-                timeout = 30L
-            )
-            if (response.code !in 200..299) {
-                log { "SEARCH | HTTP ${response.code} | q=$clean" }
-                return emptyList()
-            }
-
-            val root = JSONObject(response.text)
-            val animes = root.optJSONObject("data")?.optJSONArray("animes")
-            val out = ArrayList<SearchResponse>()
-            if (animes != null) {
-                for (i in 0 until animes.length()) {
-                    searchItem(animes.optJSONObject(i))?.let { out.add(it) }
-                }
-            }
-            log { "SEARCH | q=$clean | resultados=${out.size}" }
-            out
-        } catch (e: CancellationException) {
-            throw e
+        val encoded = try {
+            URLEncoder.encode(clean, "UTF-8")
         } catch (e: Exception) {
-            log { "SEARCH ERROR | ${e.javaClass.simpleName}: ${e.message} | q=$clean" }
-            emptyList()
+            clean.replace(" ", "+")
         }
+        val doc = getDoc("$WEB/animes?buscar=$encoded") ?: return emptyList()
+        val out = doc.select("div.ul article.li").mapNotNull { animeCard(it) }
+        log { "SEARCH | q=$clean | resultados=${out.size}" }
+        return out
     }
 
     override suspend fun quickSearch(query: String): List<SearchResponse>? = search(query)
-
-    private fun searchItem(item: JSONObject?): SearchResponse? {
-        if (item == null) return null
-        val title = item.optString("titulo").trim()
-        val slug = item.optString("slug").trim()
-        if (title.isEmpty() || slug.isEmpty()) return null
-
-        val isMovie = item.optString("tipo").equals("pelicula", true)
-        val href = if (isMovie) "$WEB/movie/$slug/" else "$WEB/anime/$slug"
-        val poster = absolute(item.optString("poster"))
-        val scoreValue = item.optString("rating").trim().toDoubleOrNull()
-            ?.let { Score.from10(it * 2.0) }
-        val yearValue = item.optString("anio").trim().toIntOrNull()
-
-        if (isMovie) {
-            return newMovieSearchResponse(title, href, TvType.AnimeMovie) {
-                posterUrl = poster
-                this.year = yearValue
-                this.score = scoreValue
-            }
-        }
-
-        return newAnimeSearchResponse(title, href, TvType.Anime) {
-            posterUrl = poster
-            this.year = yearValue
-            this.score = scoreValue
-        }
-    }
 
     /* ------------------------------------------------------------
      * Ficha (serie / película)
      * ------------------------------------------------------------ */
 
     override suspend fun load(url: String): LoadResponse? {
-        var target = url.trim()
+        val target = if (url.contains("/ver/")) seriesUrlFromWatch(url) else url.trim()
+        if (target.isEmpty()) return null
 
-        // Las tarjetas de "Últimos episodios" enlazan a la serie, pero si llega
-        // una URL de episodio se resuelve la serie con el botón LISTA.
-        if (target.contains("/episode/")) {
-            log { "LOAD | url de episodio, buscando serie | ${short(target)}" }
-            val episodeDoc = getDoc(target)
-            val lista = episodeDoc?.select("a.btn-nav")
-                ?.firstOrNull { it.text().trim().equals("LISTA", true) }
-                ?.attr("href")
-                ?.trim()
-            target = when {
-                !lista.isNullOrBlank() -> lista
-                else -> {
-                    val m = Regex("""/episode/(.+?)-\d+x\d+/?$""").find(target)
-                    if (m != null) "$WEB/anime/${m.groupValues[1]}" else return null
-                }
-            }
-        }
+        val doc = getDoc(target) ?: return null
 
-        val canonical = target.substringBefore('#').trim()
-        if (canonical.isEmpty()) return null
-
-        val doc = getDoc(canonical) ?: return null
-
-        val title = doc.selectFirst("h1.anime-title-desktop")?.text()?.trim()
-            ?: doc.selectFirst("h1.anime-title-mobile")?.text()?.trim()
+        val title = doc.selectFirst(".info-b h1")?.text()?.trim()
             ?: doc.selectFirst("meta[property=og:title]")?.attr("content")
                 ?.substringBefore(" - ")?.trim()
         if (title.isNullOrBlank()) {
-            log { "LOAD FAIL | sin título | ${short(canonical)}" }
+            log { "LOAD FAIL | sin título | ${short(target)}" }
             return null
         }
 
-        val poster = imageUrl(doc.selectFirst("img.main-poster-img"))
-            ?: imageUrl(doc.selectFirst("#mainPosterImg"))
-        val plotText = doc.selectFirst(".anime-sinopsis-contenedor")?.text()?.trim()
-        val tagList = doc.selectFirst(".anime-categorias")
-            ?.select("span")
-            ?.map { it.text().trim() }
-            ?.filter { it.isNotEmpty() }
-            ?: emptyList()
-        val yearValue = doc.select("i.fa-calendar-alt")
-            .mapNotNull { it.parent()?.selectFirst("span")?.text()?.trim()?.toIntOrNull() }
-            .firstOrNull { it in 1900..2100 }
-        val scoreValue = doc.selectFirst("#rating-val")?.text()?.trim()
-            ?.toDoubleOrNull()?.let { Score.from10(it * 2.0) }
-        val statusText = doc.selectFirst(".label-poster")?.text()?.trim().orEmpty()
+        val poster = imageUrl(doc.selectFirst(".info .info-a figure.i img"))
+            ?: imageUrl(doc.selectFirst(".info figure.i img"))
+        val plotText = doc.selectFirst(".info-b .tx")?.text()?.trim()
+        val tagList = doc.select(".info-b .gn a")
+            .map { it.text().trim() }
+            .filter { it.isNotEmpty() }
+        val statusText = doc.selectFirst(".info-b span.e")?.text()?.trim().orEmpty()
         val statusValue = when {
-            statusText.contains("EMISION", true) || statusText.contains("EMISIÓN", true) -> ShowStatus.Ongoing
-            statusText.contains("FINALIZ", true) || statusText.contains("COMPLET", true) -> ShowStatus.Completed
+            statusText.contains("emisi", true) || statusText.contains("emisión", true) ->
+                ShowStatus.Ongoing
+            statusText.contains("finaliz", true) || statusText.contains("complet", true) ->
+                ShowStatus.Completed
             else -> null
         }
-        val isMovie = canonical.contains("/movie/")
+
+        val meta = doc.select(".info-b .dt li").map { it.text().trim() }
+        val typeText = meta.firstOrNull { it.startsWith("Tipo:", true) }
+            ?.substringAfter(":")?.trim().orEmpty()
+        val isMovie = typeText.contains("pel", true) || typeText.contains("movie", true)
+        val type = if (isMovie) TvType.AnimeMovie else tvType(typeText)
+
+        val th = doc.selectFirst(".th[data-sl]")
+        val slug = th?.attr("data-sl")?.trim()?.takeIf { it.isNotEmpty() }
+            ?: target.substringAfter("/anime/", "").substringBefore('/').substringBefore('?')
+        val parsed = parseEpisodes(doc)
+        val dub = isDubTitle(title, target)
 
         log {
-            "LOAD | title=$title | tipo=${if (isMovie) "PELICULA" else "SERIE"} | " +
-                "año=${yearValue ?: "-"} | nota=${scoreValue ?: "-"} | tags=${tagList.size}"
+            "LOAD | title=$title | tipo=${typeText.ifBlank { "-" }} | " +
+                "slug=$slug | episodios=${parsed.size} | audio=${if (dub) "dub" else "sub"}"
         }
 
         if (isMovie) {
-            return newMovieLoadResponse(title, canonical, TvType.AnimeMovie, canonical) {
+            val first = parsed.minByOrNull { it.numberInt ?: Int.MAX_VALUE }
+            val dataUrl = if (first != null) {
+                "$WEB/ver/$slug-${first.number}${first.codPart}"
+            } else {
+                target
+            }
+            return newMovieLoadResponse(title, target, TvType.AnimeMovie, dataUrl) {
                 posterUrl = poster
                 backgroundPosterUrl = poster
                 plot = plotText
-                year = yearValue
                 tags = tagList
-                score = scoreValue
             }
         }
 
-        val slug = Regex("""/anime/([^/?#]+)""").find(canonical)?.groupValues?.get(1)
-            ?: canonical.trimEnd('/').substringAfterLast('/')
-        val parsed = parseEpisodes(doc)
-        log { "LOAD | slug=$slug | episodios=${parsed.size}" }
-
-        if (slug.isBlank() || parsed.isEmpty()) {
-            return newAnimeLoadResponse(title, canonical, TvType.Anime) {
-                posterUrl = poster
-                backgroundPosterUrl = poster
-                plot = plotText
-                year = yearValue
-                tags = tagList
-                score = scoreValue
-                showStatus = statusValue
+        val sorted = parsed.sortedBy { it.numberInt ?: Int.MAX_VALUE }
+        val episodes = sorted.mapIndexed { index, ep ->
+            newEpisode("$WEB/ver/$slug-${ep.number}${ep.codPart}") {
+                name = "Episodio ${ep.number}"
+                episode = ep.numberInt ?: (index + 1)
+                season = 1
             }
         }
 
-        val subEpisodes = ArrayList<Episode>(parsed.size)
-        val dubEpisodes = ArrayList<Episode>()
-
-        for (ep in parsed.sortedWith(compareBy({ it.season }, { it.number }))) {
-            val epUrl = "$WEB/episode/$slug-${ep.season}x${ep.rawNumber}/"
-
-            // El marcador viaja en el dato del episodio y permite filtrar
-            // los servidores: subtitulado = japonés, doblado = latino/castellano.
-            fun makeEpisode(mode: String): Episode = newEpisode("$epUrl#jara=$mode", initializer = {
-                this.name = ep.title ?: "Episodio ${ep.number}"
-                this.episode = ep.number
-                this.season = ep.season
-                // Sin miniatura por episodio: la ficha abre mucho más rápido
-                // (One Piece tiene más de 1000 episodios).
-                ep.date?.let { addDate(it, "yyyy-MM-dd HH:mm:ss") }
-            })
-
-            val hasSub = ep.languages.any { isSubLanguage(it) }
-            val hasDub = ep.languages.any { isDubLanguage(it) }
-            if (hasSub || !hasDub) subEpisodes.add(makeEpisode("sub"))
-            if (hasDub) dubEpisodes.add(makeEpisode("dub"))
-        }
-
-        log { "LOAD IDIOMAS | title=$title | sub=${subEpisodes.size} | dub=${dubEpisodes.size}" }
-
-        return newAnimeLoadResponse(title, canonical, TvType.Anime) {
+        return newAnimeLoadResponse(title, target, type) {
             posterUrl = poster
             backgroundPosterUrl = poster
             plot = plotText
-            year = yearValue
             tags = tagList
-            score = scoreValue
             showStatus = statusValue
-            addEpisodes(DubStatus.Subbed, subEpisodes)
-            addEpisodes(DubStatus.Dubbed, dubEpisodes)
+            addEpisodes(if (dub) DubStatus.Dubbed else DubStatus.Subbed, episodes)
         }
     }
 
-    /** Lee TEMPORADAS_DATA de la ficha de la serie. */
-    private fun parseEpisodes(doc: Document): List<JaraEpisode> {
-        val html = doc.html()
+    /** Lee `var eps = [[numero, imagen, codigo], ...]` de la ficha. */
+    private fun parseEpisodes(doc: Document): List<HenaoEpisode> {
         val json = extractJsonArray(
-            html,
-            "TEMPORADAS_DATA =",
-            "TEMPORADAS_DATA=",
-            "TEMPORADAS_DATA"
+            doc.html(),
+            "var eps =",
+            "var eps=",
+            "var eps",
+            "eps ="
         )
         if (json == null) {
-            log { "LOAD | TEMPORADAS_DATA no encontrado" }
+            log { "LOAD | lista de episodios no encontrada" }
             return emptyList()
         }
 
-        val seasons = try {
+        val array = try {
             JSONArray(json)
         } catch (e: Exception) {
-            log { "LOAD | TEMPORADAS_DATA inválido: ${e.message}" }
+            log { "LOAD | lista de episodios inválida: ${e.message}" }
             return emptyList()
         }
 
-        val out = ArrayList<JaraEpisode>()
-        for (s in 0 until seasons.length()) {
-            val seasonObj = seasons.optJSONObject(s) ?: continue
-            val seasonNum = seasonObj.optInt("numero_temporada", s + 1)
-            val episodes = seasonObj.optJSONArray("episodios") ?: continue
-            for (e in 0 until episodes.length()) {
-                val ep = episodes.optJSONObject(e) ?: continue
-                val raw = ep.optString("numero_episodio").trim()
-                if (raw.isEmpty()) continue
-                val languages = ep.optJSONArray("idiomas")?.let { arr ->
-                    (0 until arr.length()).mapNotNull { i ->
-                        arr.optString(i).trim().takeIf { it.isNotEmpty() }
-                    }
-                }.orEmpty()
-                out.add(
-                    JaraEpisode(
-                        season = seasonNum,
-                        number = raw.toIntOrNull() ?: (e + 1),
-                        rawNumber = raw,
-                        title = ep.optString("nombre_episodio").trim().takeIf { it.isNotEmpty() },
-                        date = ep.optString("fecha_actualizacion").trim().takeIf { it.isNotEmpty() },
-                        languages = languages
-                    )
-                )
+        val out = ArrayList<HenaoEpisode>(array.length())
+        for (i in 0 until array.length()) {
+            val item = array.optJSONArray(i)
+            val raw = when {
+                item != null -> item.optString(0).trim()
+                else -> array.optString(i).trim()
             }
+            if (raw.isEmpty()) continue
+            val cod = item?.optString(2)?.trim().orEmpty()
+            out.add(
+                HenaoEpisode(
+                    number = raw,
+                    numberInt = raw.toDoubleOrNull()?.toInt(),
+                    cod = cod
+                )
+            )
         }
         return out
     }
@@ -764,41 +647,42 @@ class AnimeJaraProvider : MainAPI() {
         callback: (ExtractorLink) -> Unit
     ): Boolean {
         val rawData = data.trim()
-        val selection = rawData.substringAfter("#jara=", "").lowercase()
-        val url = rawData.substringBefore("#jara=")
-        log {
-            "LINKS | $url" + if (selection.isNotEmpty()) " | modo=$selection" else ""
-        }
-        if (url.isEmpty() || !url.contains("animejara.com")) {
-            log { "LINKS FAIL | url no reconocida" }
-            return false
-        }
+        log { "LINKS | $rawData" }
 
         return try {
-            val response = app.get(url, headers = HEADERS, timeout = 30L)
-            if (response.code !in 200..299) {
-                log { "LINKS | HTTP ${response.code} (se procesa igual) | ${short(url)}" }
-            }
-
-            val html = response.text
-            val isMovie = url.contains("/movie/")
-            val allGroups = parseLanguageGroups(response.document, html, isMovie)
-            val groups = when (selection) {
-                "sub" -> allGroups.filter { isSubLanguage(it.name) }
-                "dub" -> allGroups.filter { isDubLanguage(it.name) }
-                else -> allGroups
-            }
-            if (groups.isEmpty()) {
-                log {
-                    "LINKS FAIL | sin idiomas para modo " +
-                        "'${selection.ifEmpty { "todos" }}' | ${short(url)}"
-                }
+            val watchUrl = resolveWatchUrl(rawData)
+            if (watchUrl == null) {
+                log { "LINKS FAIL | no se pudo resolver el episodio | ${short(rawData)}" }
                 return false
             }
 
+            val doc = getDoc(watchUrl) ?: return false
+            val encrypt = doc.selectFirst("ul.opt")?.attr("data-encrypt")?.trim().orEmpty()
+            val candidates = LinkedHashMap<String, ServerCandidate>()
+
+            if (encrypt.isNotEmpty()) {
+                for (server in fetchOptionServers(encrypt, watchUrl)) {
+                    candidates.putIfAbsent(server.url, server)
+                }
+            }
+
+            // Episodios antiguos no traen opciones en /hj, solo descargas.
+            if (candidates.isEmpty()) {
+                val rawDownloads = doc.selectFirst(".dwn")?.attr("data-dwn").orEmpty()
+                for (server in parseDownloads(rawDownloads, watchUrl)) {
+                    candidates.putIfAbsent(server.url, server)
+                }
+            }
+
+            if (candidates.isEmpty()) {
+                log { "LINKS FAIL | sin servidores | ${short(watchUrl)}" }
+                return false
+            }
+
+            val ordered = orderServers(candidates.values.toList())
             log {
-                "LINKS IDIOMAS | modo=${selection.ifEmpty { "todos" }} | " +
-                    groups.joinToString { "${it.name}(${it.embeds.size})" }
+                "LINKS SERVIDORES | ${ordered.size} | " +
+                    ordered.joinToString { it.name.ifBlank { hostOf(it.url) } }
             }
 
             val emitted = ConcurrentHashMap.newKeySet<String>()
@@ -809,214 +693,159 @@ class AnimeJaraProvider : MainAPI() {
                 total.incrementAndGet()
             }
 
-            // Todos los idiomas y servidores a la vez: los enlaces van
-            // apareciendo conforme responden, sin esperar a los lentos.
             withTimeoutOrNull(LINKS_BUDGET_MS) {
                 coroutineScope {
-                    groups.map { group ->
-                        async { resolveGroup(group, url, emitted, subtitleCallback, emit) }
-                    }.awaitAll()
+                    val channel = Channel<ServerResult?>(Channel.UNLIMITED)
+                    val jobs = ordered.map { candidate ->
+                        launch {
+                            val result = try {
+                                if (isByseUrl(candidate.url)) {
+                                    withTimeoutOrNull(BYSE_TIMEOUT_MS) {
+                                        BYSE_GATE.withPermit {
+                                            resolveServer(candidate, watchUrl, subtitleCallback)
+                                        }
+                                    }
+                                } else {
+                                    withTimeoutOrNull(SERVER_TIMEOUT_MS) {
+                                        SERVER_GATE.withPermit {
+                                            resolveServer(candidate, watchUrl, subtitleCallback)
+                                        }
+                                    }
+                                }
+                            } catch (e: CancellationException) {
+                                channel.trySend(null)
+                                return@launch
+                            } catch (e: Exception) {
+                                log {
+                                    "LINKS ERROR | ${hostOf(candidate.url)} | " +
+                                        "${e.javaClass.simpleName}: ${e.message}"
+                                }
+                                null
+                            }
+                            channel.trySend(result)
+                        }
+                    }
+
+                    val usedServices = HashSet<String>()
+                    var count = 0
+                    var pending = jobs.size
+                    while (pending > 0 && count < MAX_LINKS) {
+                        val result = channel.receive()
+                        pending--
+                        if (result == null) continue
+                        if (!usedServices.add(result.service)) continue
+                        if (!emitted.add(result.link.url)) continue
+                        emit(result.link)
+                        count++
+                        log {
+                            "LINKS OK | ${result.service} | " +
+                                short(result.link.url)
+                        }
+                    }
+
+                    jobs.forEach { it.cancel() }
+                    channel.close()
                 }
             }
 
-            log { "LINKS FIN | emitidos=${total.get()} | ${short(url)}" }
+            log { "LINKS FIN | emitidos=${total.get()} | ${short(watchUrl)}" }
             total.get() > 0
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            log { "LINKS ERROR | ${e.javaClass.simpleName}: ${e.message} | ${short(url)}" }
+            log { "LINKS ERROR | ${e.javaClass.simpleName}: ${e.message}" }
             false
         }
     }
 
-    /**
-     * Empareja los botones de idioma con sus URLs de embed.
-     * - Episodios: `const enlaces = [url, ...]` (un embed por idioma).
-     * - Películas: `const dataIdiomas = [[url, ...], ...]` (varios por idioma).
-     */
-    private fun parseLanguageGroups(
-        doc: Document,
-        html: String,
-        isMovie: Boolean
-    ): List<LanguageGroup> {
-        val buttons = ArrayList<Pair<Int, String>>()
-        for (btn in doc.select(".botones-idioma .boton-idioma")) {
-            val name = btn.selectFirst(".lang-name")?.text()?.trim().orEmpty()
-            val index = Regex("""cambiarIdioma(?:Grupo)?\(\s*(\d+)""")
-                .find(btn.attr("onclick"))
-                ?.groupValues?.get(1)?.toIntOrNull()
-            if (name.isNotEmpty() || index != null) {
-                buttons.add((index ?: buttons.size) to name)
-            }
-        }
+    /** Acepta la URL del episodio o la de la ficha y devuelve `/ver/...`. */
+    private suspend fun resolveWatchUrl(target: String): String? {
+        if (target.contains("/ver/")) return target
+        if (!target.contains("/anime/")) return null
 
-        val json = if (isMovie) {
-            extractJsonArray(html, "dataIdiomas =", "dataIdiomas=", "dataIdiomas")
-        } else {
-            extractJsonArray(
-                html,
-                "const enlaces =",
-                "const enlaces=",
-                "var enlaces =",
-                "let enlaces =",
-                "enlaces ="
+        val doc = getDoc(target) ?: return null
+        val slug = doc.selectFirst(".th[data-sl]")?.attr("data-sl")?.trim().orEmpty()
+        if (slug.isEmpty()) return null
+        val first = parseEpisodes(doc).minByOrNull { it.numberInt ?: Int.MAX_VALUE }
+            ?: return null
+        return "$WEB/ver/$slug-${first.number}${first.codPart}"
+    }
+
+    /** POST /hj: devuelve la lista de servidores con la URL en hexadecimal. */
+    private suspend fun fetchOptionServers(
+        encrypt: String,
+        referer: String
+    ): List<ServerCandidate> {
+        return try {
+            val response = app.post(
+                "$WEB/hj",
+                headers = HEADERS + mapOf(
+                    "Referer" to referer,
+                    "Origin" to WEB,
+                    "X-Requested-With" to "XMLHttpRequest",
+                    "Content-Type" to "application/x-www-form-urlencoded; charset=UTF-8",
+                    "Accept" to "*/*"
+                ),
+                data = mapOf("acc" to "opt", "i" to encrypt),
+                timeout = 20L
             )
-        }
-        if (json == null) {
-            log { "LINKS | JSON de idiomas no encontrado (movie=$isMovie)" }
-            return emptyList()
-        }
+            if (response.code !in 200..299) {
+                log { "LINKS /hj | HTTP ${response.code}" }
+                return emptyList()
+            }
+            val body = response.text.trim()
+            if (body.isEmpty()) {
+                log { "LINKS /hj | respuesta vacía" }
+                return emptyList()
+            }
 
-        val array = try {
-            JSONArray(json)
+            val fragment = Jsoup.parseBodyFragment(body)
+            val out = ArrayList<ServerCandidate>()
+            for (li in fragment.select("li[encrypt]")) {
+                val url = hexToAscii(li.attr("encrypt"))
+                if (url == null || !url.startsWith("http")) continue
+                val name = li.selectFirst("span")?.text()?.trim().orEmpty()
+                    .ifBlank { li.attr("title").removePrefix("Opción ").trim() }
+                out.add(ServerCandidate(name, url, referer))
+            }
+            log { "LINKS /hj | servidores=${out.size}" }
+            out.distinctBy { it.url }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
-            log { "LINKS | JSON de idiomas inválido: ${e.message}" }
+            log { "LINKS /hj ERROR | ${e.javaClass.simpleName}: ${e.message}" }
+            emptyList()
+        }
+    }
+
+    /** Enlaces de descarga (data-dwn) como último respaldo. */
+    private fun parseDownloads(raw: String, referer: String): List<ServerCandidate> {
+        if (raw.isBlank()) return emptyList()
+        val decoded = raw.replace("&quot;", "\"")
+            .replace("&#34;", "\"")
+            .replace("\\/", "/")
+        val array = try {
+            JSONArray(decoded)
+        } catch (e: Exception) {
+            log { "LINKS DWN | JSON inválido: ${e.message}" }
             return emptyList()
         }
-
-        val groups = ArrayList<LanguageGroup>()
-        val used = HashSet<Int>()
-
-        if (!isMovie) {
-            for ((index, name) in buttons) {
-                val embed = array.optString(index).trim()
-                if (!embed.startsWith("http")) continue
-                used.add(index)
-                groups.add(LanguageGroup(name.ifBlank { "Audio ${index + 1}" }, listOf(embed)))
-            }
-            for (i in 0 until array.length()) {
-                if (i in used) continue
-                val embed = array.optString(i).trim()
-                if (embed.startsWith("http")) {
-                    groups.add(LanguageGroup("Audio ${i + 1}", listOf(embed)))
-                }
-            }
-        } else {
-            for ((index, name) in buttons) {
-                val urls = urlsAt(array, index)
-                if (urls.isEmpty()) continue
-                used.add(index)
-                groups.add(LanguageGroup(name.ifBlank { "Audio ${index + 1}" }, urls))
-            }
-            for (i in 0 until array.length()) {
-                if (i in used) continue
-                val urls = urlsAt(array, i)
-                if (urls.isNotEmpty()) {
-                    groups.add(LanguageGroup("Audio ${i + 1}", urls))
-                }
-            }
+        val out = ArrayList<ServerCandidate>(array.length())
+        for (i in 0 until array.length()) {
+            val url = array.optString(i).trim()
+            if (!url.startsWith("http")) continue
+            out.add(ServerCandidate(hostOf(url).substringBefore('.'), url, referer))
         }
-
-        return groups
-    }
-
-    private fun urlsAt(array: JSONArray, index: Int): List<String> {
-        val inner = array.optJSONArray(index)
-        if (inner == null) {
-            val single = array.optString(index).trim()
-            return if (single.startsWith("http")) listOf(single) else emptyList()
-        }
-        val out = ArrayList<String>(inner.length())
-        for (i in 0 until inner.length()) {
-            val url = inner.optString(i).trim()
-            if (url.startsWith("http")) out.add(url)
-        }
-        return out
-    }
-
-    /**
-     * Resuelve un idioma. Lanza todos sus servidores a la vez y va emitiendo
-     * el primero que responde de cada servicio hasta juntar dos. Byse se
-     * arranca primero (es el más lento por el PoW), pero se cancela en cuanto
-     * dos servidores rápidos ya dieron enlace.
-     */
-    private suspend fun resolveGroup(
-        group: LanguageGroup,
-        sourcePage: String,
-        emitted: MutableSet<String>,
-        subtitleCallback: (SubtitleFile) -> Unit,
-        callback: (ExtractorLink) -> Unit
-    ): Int = coroutineScope {
-        val label = prettyLang(group.name)
-        val servers = group.embeds.map { embed ->
-            async {
-                fetchServers(embed, "$WEB/").map { (name, url) ->
-                    ServerCandidate(name, url, embed)
-                }
-            }
-        }.awaitAll().flatten()
-        val ordered = orderServers(servers)
-        if (ordered.isEmpty()) {
-            log { "LINKS | embed sin servidores | $label" }
-            return@coroutineScope 0
-        }
-
-        log {
-            "LINKS SERVIDORES | $label | " +
-                ordered.joinToString { it.name.ifBlank { hostOf(it.url) } }
-        }
-
-        val launchOrder = ordered.sortedBy { if (isByseUrl(it.url)) 0 else 1 }
-        val channel = Channel<ServerResult?>(Channel.UNLIMITED)
-        val jobs = launchOrder.map { candidate ->
-            launch {
-                val result = try {
-                    if (isByseUrl(candidate.url)) {
-                        // Un solo PoW a la vez: compite por CPU con el resto.
-                        withTimeoutOrNull(BYSE_TIMEOUT_MS) {
-                            BYSE_GATE.withPermit {
-                                resolveServer(candidate, label, sourcePage, subtitleCallback)
-                            }
-                        }
-                    } else {
-                        withTimeoutOrNull(SERVER_TIMEOUT_MS) {
-                            SERVER_GATE.withPermit {
-                                resolveServer(candidate, label, sourcePage, subtitleCallback)
-                            }
-                        }
-                    }
-                } catch (e: CancellationException) {
-                    // Si fue un timeout interno, avisa con null para que el
-                    // grupo no se quede esperando; si cancelaron todo, da igual.
-                    channel.trySend(null)
-                    return@launch
-                } catch (e: Exception) {
-                    log {
-                        "LINKS ERROR | $label | ${hostOf(candidate.url)} | " +
-                            "${e.javaClass.simpleName}: ${e.message}"
-                    }
-                    null
-                }
-                channel.trySend(result)
-            }
-        }
-
-        val usedServices = HashSet<String>()
-        var count = 0
-        var pending = jobs.size
-        while (pending > 0 && count < MAX_LINKS_PER_LANGUAGE) {
-            val result = channel.receive()
-            pending--
-            if (result == null) continue
-            if (!usedServices.add(result.service)) continue
-            if (!emitted.add(result.link.url)) continue
-            callback(result.link)
-            count++
-            log { "LINKS OK | $label | ${result.service} | ${short(result.link.url)}" }
-        }
-
-        jobs.forEach { it.cancel() }
-        channel.close()
-        count
+        return out.distinctBy { it.url }
     }
 
     private suspend fun resolveServer(
         candidate: ServerCandidate,
-        label: String,
         sourcePage: String,
         subtitleCallback: (SubtitleFile) -> Unit
     ): ServerResult? {
         val host = hostOf(candidate.url)
+        val label = candidate.name.ifBlank { host }
 
         if (isByseUrl(candidate.url)) {
             log { "LINKS BYSE | $label | ${short(candidate.url)}" }
@@ -1034,7 +863,7 @@ class AnimeJaraProvider : MainAPI() {
             if (manual != null) {
                 return ServerResult(
                     "filelions",
-                    jaraLink(label, "FileLions", manual.url, ExtractorLinkType.M3U8, manual.referer)
+                    henaoLink(label, "FileLions", manual.url, ExtractorLinkType.M3U8, manual.referer)
                 )
             }
             log { "LINKS FILELIONS FAIL | $label | se prueba el extractor" }
@@ -1061,8 +890,8 @@ class AnimeJaraProvider : MainAPI() {
         val best = pickBestLink(collected)
         if (best != null) {
             val tagged = newExtractorLink(
-                source = "AnimeJara",
-                name = "AnimeJara · $label · ${best.name}",
+                source = "HenaoJara",
+                name = "HenaoJara · $label · ${best.name}",
                 url = best.url,
                 type = best.type
             ) {
@@ -1079,7 +908,7 @@ class AnimeJaraProvider : MainAPI() {
             if (manual != null) {
                 return ServerResult(
                     serviceKey(host),
-                    jaraLink(label, host, manual.url, ExtractorLinkType.M3U8, manual.referer)
+                    henaoLink(label, host, manual.url, ExtractorLinkType.M3U8, manual.referer)
                 )
             }
         }
@@ -1100,6 +929,7 @@ class AnimeJaraProvider : MainAPI() {
             clean.contains("voe") -> "voe"
             clean.contains("streamtape") -> "streamtape"
             clean.contains("mp4upload") -> "mp4upload"
+            clean.contains("doodstream") -> "doodstream"
             clean.contains("byse") -> "byse"
             else -> clean.substringBefore('.')
         }
@@ -1113,15 +943,15 @@ class AnimeJaraProvider : MainAPI() {
 
     private fun isByseUrl(url: String): Boolean = BYSE_EMBED.containsMatchIn(url)
 
-    private suspend fun jaraLink(
+    private suspend fun henaoLink(
         label: String,
         sourceName: String,
         url: String,
         type: ExtractorLinkType,
         referer: String?
     ): ExtractorLink = newExtractorLink(
-        source = "AnimeJara",
-        name = "AnimeJara · $label · $sourceName",
+        source = "HenaoJara",
+        name = "HenaoJara · $label · $sourceName",
         url = url,
         type = type
     ) {
@@ -1146,46 +976,6 @@ class AnimeJaraProvider : MainAPI() {
                 }
             }.thenBy { it.quality }
         )
-    }
-
-    private suspend fun fetchServers(
-        embedUrl: String,
-        referer: String
-    ): List<Pair<String, String>> {
-        val response = try {
-            app.get(
-                embedUrl,
-                headers = HEADERS + mapOf("Referer" to referer),
-                timeout = 20L
-            )
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            log { "LINKS | embed error | ${e.javaClass.simpleName}: ${e.message}" }
-            return emptyList()
-        }
-
-        // Enlace -> nombre del servidor (sin duplicados, mantiene el orden).
-        val found = LinkedHashMap<String, String>()
-
-        for (li in response.document.select("li[onclick]")) {
-            val onclick = li.attr("onclick")
-            val serverUrl = Regex("""playVideo\(\s*["']([^"']+)["']\s*\)""")
-                .find(onclick)?.groupValues?.get(1)?.trim().orEmpty()
-            if (!serverUrl.startsWith("http")) continue
-            val serverName = li.selectFirst(".nombre-server")?.text()?.trim().orEmpty()
-            found.putIfAbsent(serverUrl, serverName)
-        }
-
-        if (found.isEmpty()) {
-            val regex = Regex("""playVideo\(\s*(?:&quot;|")(.*?)(?:&quot;|")""")
-            for (match in regex.findAll(response.text)) {
-                val serverUrl = match.groupValues[1].trim()
-                if (serverUrl.startsWith("http")) found.putIfAbsent(serverUrl, "")
-            }
-        }
-
-        return found.entries.map { it.value to it.key }
     }
 
     private fun orderServers(servers: List<ServerCandidate>): List<ServerCandidate> {
@@ -1696,8 +1486,8 @@ class AnimeJaraProvider : MainAPI() {
                     short(streamUrl)
             }
             return newExtractorLink(
-                source = "AnimeJara",
-                name = "AnimeJara · $label · Byse",
+                source = "HenaoJara",
+                name = "HenaoJara · $label · Byse",
                 url = streamUrl,
                 type = when {
                     isHls -> ExtractorLinkType.M3U8

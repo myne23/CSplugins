@@ -1,13 +1,13 @@
-package com.animejara
+package com.henaojara
 
 import android.content.Context
 import com.lagradost.cloudstream3.plugins.CloudstreamPlugin
 import com.lagradost.cloudstream3.plugins.Plugin
 
 @CloudstreamPlugin
-class AnimeJaraPlugin : Plugin() {
+class HenaoJaraPlugin : Plugin() {
 
     override fun load(context: Context) {
-        registerMainAPI(AnimeJaraProvider())
+        registerMainAPI(HenaoJaraProvider())
     }
 }
