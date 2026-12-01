@@ -2,7 +2,7 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.1")
 }
 
-version = 3
+version = 4
 
 cloudstream {
     description = "MonosChinos — anime sub español"
@@ -19,5 +19,5 @@ cloudstream {
     requiresResources = false
     language = "es"
 
-    iconUrl = "https://monoschinos.st/favicon.ico"
+    iconUrl = "https://vww.monoschinos2.net/cdn/img/favicon.ico"
 }

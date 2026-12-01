@@ -30,6 +30,14 @@ import javax.crypto.spec.SecretKeySpec
 private const val DEBUG = true
 private const val TAG = "MonosChinos"
 private const val LATEST = "latest"
+private const val AIRING = "airing"
+private const val CATALOG = "catalog"
+private const val GENRE_ACTION = "genero/accion"
+private const val GENRE_COMEDY = "genero/comedia"
+
+private const val PRIMARY_BASE = "https://vww.monoschinos2.net"
+private const val SECONDARY_BASE = "https://monoschinos.st"
+private const val SITE_COOLDOWN_MS = 5 * 60 * 1000L
 
 private const val UA =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
@@ -55,7 +63,7 @@ private val RX_HREF_ANIME = Regex("""href=["']([^"']*/anime/[^"']+)["']""", OPT_
 private val RX_HREF_ANY = Regex("""href=["']([^"']+)["']""", OPT_I)
 private val RX_DATA_SRC = Regex("""data-src=["']([^"']+)["']""", OPT_I)
 private val RX_IMG_SRC = Regex("""<img[^>]+src=["']([^"']+)["']""", OPT_I)
-private val RX_ALT = Regex("""alt=["']([^"']+)["']""", OPT_I)
+private val RX_ALT = Regex("""alt\s*=\s*(["'])([\s\S]*?)\1""", OPT_I)
 private val RX_HEADING = Regex("""<h[1-6][^>]*>([\s\S]*?)</h[1-6]>""", OPT_ID)
 private val RX_TAGS = Regex("""<[^>]+>""")
 private val RX_SPACES = Regex("""\s+""")
@@ -91,6 +99,27 @@ private val VOE_TOKEN = Regex("""name=["']_token["'][^>]+value=["']([^"']+)["']"
 private val VOE_CHALLENGE = Regex("""<altcha-widget[^>]+challenge=["']([^"']+)["']""")
 private val VOE_SOURCE = Regex(""""source"\s*:\s*"([^"]+)"""")
 
+private val RX_PRIMARY_GRID = Regex(
+    """<li[^>]*class=["'][^"']*ficha_efecto[^"']*["'][^>]*>([\s\S]*?)</li>""",
+    OPT_ID
+)
+private val RX_PRIMARY_DT = Regex("""<section[^>]*\bid=["']dt["'][^>]*>""", OPT_I)
+private val RX_HREF_VER = Regex("""href=["']([^"']*/ver/[^"']+)["']""", OPT_I)
+private val RX_PRIMARY_ENCRYPT = Regex("""data-encrypt=["']([^"']+)["']""", OPT_I)
+private val RX_PRIMARY_PLOT = Regex(
+    """<div class=["']mb-3["']>\s*<p>([\s\S]*?)</p>""",
+    OPT_ID
+)
+private val RX_PRIMARY_GENRE = Regex(
+    """href=["'][^"']*/genero/[^"']+["'][^>]*>\s*<span[^>]*>([^<]+)</span>""",
+    OPT_I
+)
+private val RX_AIR_DATE = Regex("""Fecha de emisión:</dt>\s*<dd>([^<]*)</dd>""", OPT_I)
+private val RX_DATA_I = Regex("""\bdata-i=["']([^"']*)["']""", OPT_I)
+private val RX_DATA_U = Regex("""\bdata-u=["']([^"']*)["']""", OPT_I)
+private val RX_DATA_E = Regex("""\bdata-e=["']([^"']*)["']""", OPT_I)
+private val RX_EP_NUMBER = Regex("""-episodio-(\d+)(?:-\d+)?$""", OPT_I)
+
 /* ====================================================================
  * Helpers
  * ==================================================================== */
@@ -106,6 +135,7 @@ private fun decodeEntities(value: String): String =
         .replace("&#x22;", "\"", ignoreCase = true)
         .replace("&apos;", "'", ignoreCase = true)
         .replace("&#39;", "'", ignoreCase = true)
+        .replace("&#039;", "'", ignoreCase = true)
         .replace("&#x27;", "'", ignoreCase = true)
         .replace("&aacute;", "á", ignoreCase = true)
         .replace("&eacute;", "é", ignoreCase = true)
@@ -136,13 +166,24 @@ private class LinkSink(private val callback: (ExtractorLink) -> Unit) {
     }
 }
 
+private enum class Site(val base: String) {
+    PRIMARY(PRIMARY_BASE),
+    SECONDARY(SECONDARY_BASE);
+
+    val other: Site get() = if (this == PRIMARY) SECONDARY else PRIMARY
+}
+
+private class SiteException(message: String) : Exception(message)
+
+private data class EmbedsResult(val urls: List<String>, val pageUrl: String)
+
 /* ====================================================================
  * Provider
  * ==================================================================== */
 
 class MonosChinosProvider : MainAPI() {
 
-    override var mainUrl = "https://monoschinos.st"
+    override var mainUrl = PRIMARY_BASE
     override var name = "MonosChinos"
     override val supportedTypes = setOf(TvType.Anime, TvType.TvSeries, TvType.AnimeMovie)
     override var lang = "es"
@@ -150,28 +191,144 @@ class MonosChinosProvider : MainAPI() {
 
     override val mainPage = mainPageOf(
         LATEST to "Últimos episodios",
-        "$mainUrl/emision" to "En emisión",
-        "$mainUrl/animes" to "Catálogo",
-        "$mainUrl/genero/accion" to "Acción",
-        "$mainUrl/genero/comedia" to "Comedia"
+        AIRING to "En emisión",
+        CATALOG to "Catálogo",
+        GENRE_ACTION to "Acción",
+        GENRE_COMEDY to "Comedia"
     )
 
-    private val siteHeaders: Map<String, String>
-        get() = mapOf(
-            "User-Agent" to UA,
-            "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
-            "Accept-Language" to "es-ES,es;q=0.9,en;q=0.8",
-            "Upgrade-Insecure-Requests" to "1",
-            "Referer" to "$mainUrl/"
+    @Volatile
+    private var primaryDownUntil = 0L
+
+    private fun primaryDown(): Boolean = System.currentTimeMillis() < primaryDownUntil
+
+    private fun preferredSite(): Site = if (primaryDown()) Site.SECONDARY else Site.PRIMARY
+
+    private fun markPrimaryFailed() {
+        primaryDownUntil = System.currentTimeMillis() + SITE_COOLDOWN_MS
+    }
+
+    private fun markPrimaryOk() {
+        primaryDownUntil = 0L
+    }
+
+    private fun siteOf(url: String): Site? {
+        val host = runCatching { URI(url).host.orEmpty().lowercase() }.getOrDefault("")
+        return when {
+            host.contains("monoschinos2") -> Site.PRIMARY
+            host.contains("monoschinos.st") -> Site.SECONDARY
+            else -> null
+        }
+    }
+
+    private fun translateUrl(url: String, target: Site): String {
+        val parsed = runCatching { URI(url) }.getOrNull() ?: return target.base
+        val path = parsed.path.orEmpty().ifBlank { "/" }
+        val normalized = when (target) {
+            Site.PRIMARY -> if (path.startsWith("/anime/")) path.removeSuffix("-sub-espanol") else path
+            Site.SECONDARY -> if (path.startsWith("/anime/")) {
+                if (path.endsWith("-sub-espanol")) path else "$path-sub-espanol"
+            } else path
+        }
+        val query = parsed.query?.takeIf { it.isNotBlank() }?.let { "?$it" }.orEmpty()
+        return target.base + normalized + query
+    }
+
+    private fun absoluteUrlFor(href: String, site: Site): String = when {
+        href.startsWith("http", true) -> href
+        href.startsWith("//") -> "https:$href"
+        href.startsWith("/") -> site.base + href
+        else -> site.base + "/" + href.removePrefix("./")
+    }
+
+    private fun siteHeaders(site: Site): Map<String, String> = mapOf(
+        "User-Agent" to UA,
+        "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+        "Accept-Language" to "es-ES,es;q=0.9,en;q=0.8",
+        "Upgrade-Insecure-Requests" to "1",
+        "Referer" to "${site.base}/"
+    )
+
+    private fun ajaxHeaders(site: Site, referer: String = "${site.base}/"): Map<String, String> =
+        siteHeaders(site) + mapOf(
+            "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "X-Requested-With" to "XMLHttpRequest",
+            "Origin" to site.base,
+            "Referer" to referer
         )
 
-    private val ajaxHeaders: Map<String, String>
-        get() = siteHeaders + mapOf(
-            "Accept" to "application/json, text/plain, */*",
-            "X-Requested-With" to "XMLHttpRequest"
+    private fun formHeaders(site: Site, referer: String): Map<String, String> =
+        siteHeaders(site) + mapOf(
+            "Accept" to "*/*",
+            "X-Requested-With" to "XMLHttpRequest",
+            "Origin" to site.base,
+            "Referer" to referer,
+            "Content-Type" to "application/x-www-form-urlencoded; charset=UTF-8"
         )
 
-    private fun parseCards(html: String): List<SearchResponse> {
+    private suspend fun fetchHtml(
+        url: String,
+        headers: Map<String, String>,
+        timeoutSeconds: Long = 20
+    ): String? {
+        val response = app.get(url, headers = headers, timeout = timeoutSeconds)
+        return when {
+            response.code == 404 || response.code == 410 -> null
+            response.code !in 200..299 -> throw SiteException("HTTP ${response.code} $url")
+            else -> response.text
+        }
+    }
+
+    private suspend fun <T> withSite(block: suspend (Site) -> T): T {
+        val first = preferredSite()
+        try {
+            mainUrl = first.base
+            val value = block(first)
+            if (first == Site.PRIMARY) markPrimaryOk()
+            return value
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            log { "SITE ${first.name} FAIL: ${e.message}" }
+            if (first == Site.PRIMARY) markPrimaryFailed()
+            val second = first.other
+            mainUrl = second.base
+            val value = block(second)
+            if (second == Site.PRIMARY) markPrimaryOk()
+            return value
+        }
+    }
+
+    private suspend fun <T> withSiteAt(start: Site, block: suspend (Site) -> T): T {
+        try {
+            mainUrl = start.base
+            val value = block(start)
+            if (start == Site.PRIMARY) markPrimaryOk()
+            return value
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            log { "SITE ${start.name} FAIL: ${e.message}" }
+            if (start == Site.PRIMARY) markPrimaryFailed()
+            val second = start.other
+            mainUrl = second.base
+            val value = block(second)
+            if (second == Site.PRIMARY) markPrimaryOk()
+            return value
+        }
+    }
+
+    private fun parseCards(html: String, site: Site): List<SearchResponse> {
+        val out = LinkedHashMap<String, SearchResponse>()
+        for (card in parseArticleCards(html, site)) out.putIfAbsent(card.url, card)
+        if (site == Site.PRIMARY) {
+            for (card in parsePrimaryGridCards(html)) out.putIfAbsent(card.url, card)
+        }
+        log { "parseCards(${site.name}) -> ${out.size}" }
+        return out.values.toList()
+    }
+
+    private fun parseArticleCards(html: String, site: Site): List<SearchResponse> {
         val out = ArrayList<SearchResponse>()
         val seen = HashSet<String>()
 
@@ -182,15 +339,10 @@ class MonosChinosProvider : MainAPI() {
                 ?: continue
             if (!href.contains("/anime/", true)) continue
 
-            val url = when {
-                href.startsWith("http", true) -> href
-                href.startsWith("//") -> "https:$href"
-                href.startsWith("/") -> "https://monoschinos.st$href"
-                else -> "https://monoschinos.st/$href"
-            }
+            val url = absoluteUrlFor(href, site)
             if (!seen.add(url)) continue
 
-            val title = RX_ALT.find(article)?.groupValues?.getOrNull(1)
+            val title = RX_ALT.find(article)?.groupValues?.getOrNull(2)
                 ?.let { cleanText(it) }
                 ?.takeIf { it.isNotBlank() && !it.equals("anime", true) }
                 ?: RX_HEADING.find(article)?.groupValues?.get(1)?.let { cleanText(it) }
@@ -208,12 +360,41 @@ class MonosChinosProvider : MainAPI() {
                 }
             )
         }
-
-        log { "parseCards -> ${out.size}" }
         return out
     }
 
-    private fun parseEpisodeCards(html: String): List<SearchResponse> {
+    private fun parsePrimaryGridCards(html: String): List<SearchResponse> {
+        val out = ArrayList<SearchResponse>()
+        val seen = HashSet<String>()
+
+        for (match in RX_PRIMARY_GRID.findAll(html)) {
+            val card = match.groupValues[1]
+            val href = RX_HREF_ANIME.find(card)?.groupValues?.getOrNull(1) ?: continue
+            if (!href.contains("/anime/", true)) continue
+
+            val url = absoluteUrlFor(href, Site.PRIMARY)
+            if (!seen.add(url)) continue
+
+            val title = RX_ALT.find(card)?.groupValues?.getOrNull(2)
+                ?.let { cleanText(it) }
+                ?.takeIf { it.isNotBlank() }
+                ?: RX_HEADING.find(card)?.groupValues?.get(1)?.let { cleanText(it) }
+                ?: continue
+
+            val poster = RX_DATA_SRC.find(card)?.groupValues?.getOrNull(1)
+                ?.let { cleanText(it) }
+                ?.takeIf { !it.endsWith("anime.png", true) }
+
+            out.add(
+                newAnimeSearchResponse(title, url, TvType.Anime) {
+                    this.posterUrl = poster
+                }
+            )
+        }
+        return out
+    }
+
+    private fun parseEpisodeCards(html: String, site: Site): List<SearchResponse> {
         val out = ArrayList<SearchResponse>()
         val seen = HashSet<String>()
 
@@ -222,24 +403,26 @@ class MonosChinosProvider : MainAPI() {
             val href = RX_HREF_ANY.find(article)?.groupValues?.getOrNull(1) ?: continue
             if (!href.contains("/ver/", true)) continue
 
-            val url = absoluteUrl(href)
+            val url = absoluteUrlFor(href, site)
             if (!seen.add(url)) continue
 
-            val rawTitle = RX_ALT.find(article)?.groupValues?.getOrNull(1)
+            val rawTitle = RX_ALT.find(article)?.groupValues?.getOrNull(2)
                 ?.let { cleanText(it) }
                 ?.takeIf { it.isNotBlank() }
                 ?: continue
 
-            val epSlug = url.substringAfterLast("/")
-            val number = Regex("""-episodio-(\d+)(?:-\d+)?$""", OPT_I)
-                .find(epSlug)?.groupValues?.getOrNull(1)?.toIntOrNull()
+            val epSlug = url.substringAfterLast("/").substringBefore("?")
+            val number = RX_EP_NUMBER.find(epSlug)?.groupValues?.getOrNull(1)?.toIntOrNull()
                 ?: Regex("""cap[ií]tulo\s*(\d+)""", OPT_I)
                     .find(rawTitle)?.groupValues?.getOrNull(1)?.toIntOrNull()
                 ?: continue
             val seriesSlug = epSlug
                 .replace(Regex("""-episodio-\d+(?:-\d+)?$""", OPT_I), "")
                 .removeSuffix("-sub-espanol")
-            val seriesUrl = "$mainUrl/anime/$seriesSlug-sub-espanol"
+            val seriesUrl = when (site) {
+                Site.PRIMARY -> "${site.base}/anime/$seriesSlug"
+                Site.SECONDARY -> "${site.base}/anime/$seriesSlug-sub-espanol"
+            }
             val baseTitle = rawTitle
                 .replace(Regex("""\s*cap[ií]tulo\s*\d+\s*$""", OPT_I), "")
                 .trim()
@@ -258,32 +441,40 @@ class MonosChinosProvider : MainAPI() {
             )
         }
 
-        log { "parseEpisodeCards -> ${out.size}" }
+        log { "parseEpisodeCards(${site.name}) -> ${out.size}" }
         return out
     }
 
     /* ------------------------------ HOME ------------------------------ */
 
-    override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        if (request.data == LATEST) {
-            val items = try {
-                parseEpisodeCards(app.get(mainUrl, headers = siteHeaders, timeout = 20).text)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                log { "HOME ERROR ${request.name}: ${e.message}" }
-                emptyList()
+    private fun sectionUrl(site: Site, section: String, page: Int): String {
+        val url = when (section) {
+            AIRING -> if (site == Site.PRIMARY) {
+                "${site.base}/animes?estado=en+emision"
+            } else {
+                "${site.base}/emision"
             }
-            return newHomePageResponse(request.name, items, hasNext = false)
+
+            CATALOG -> "${site.base}/animes"
+            else -> "${site.base}/$section"
         }
+        if (page <= 1) return url
+        val param = if (site == Site.PRIMARY) "pag" else "p"
+        val separator = if (url.contains("?")) "&" else "?"
+        return "$url$separator$param=$page"
+    }
 
-        val base = request.data.ifBlank { mainUrl }
-        val url = if (page > 1) {
-            if (base.contains("?")) "$base&p=$page" else "$base?p=$page"
-        } else base
-
+    override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         val items = try {
-            parseCards(app.get(url, headers = siteHeaders, timeout = 20).text)
+            withSite { site ->
+                val html = if (request.data == LATEST) {
+                    fetchHtml(site.base, siteHeaders(site))
+                } else {
+                    fetchHtml(sectionUrl(site, request.data, page), siteHeaders(site))
+                } ?: return@withSite emptyList<SearchResponse>()
+
+                if (request.data == LATEST) parseEpisodeCards(html, site) else parseCards(html, site)
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -291,15 +482,26 @@ class MonosChinosProvider : MainAPI() {
             emptyList()
         }
 
-        return newHomePageResponse(request.name, items, hasNext = items.isNotEmpty() && items.size >= 20)
+        return newHomePageResponse(
+            request.name,
+            items,
+            hasNext = request.data != LATEST && items.isNotEmpty() && items.size >= 20
+        )
     }
 
     /* ----------------------------- SEARCH ----------------------------- */
 
     override suspend fun search(query: String): List<SearchResponse>? {
-        val url = "$mainUrl/buscar?q=${URLEncoder.encode(query, "UTF-8")}"
         return try {
-            parseCards(app.get(url, headers = siteHeaders, timeout = 20).text)
+            withSite { site ->
+                val encoded = URLEncoder.encode(query, "UTF-8")
+                val url = when (site) {
+                    Site.PRIMARY -> "${site.base}/animes?buscar=$encoded"
+                    Site.SECONDARY -> "${site.base}/buscar?q=$encoded"
+                }
+                val html = fetchHtml(url, siteHeaders(site)) ?: return@withSite emptyList<SearchResponse>()
+                parseCards(html, site)
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -311,24 +513,120 @@ class MonosChinosProvider : MainAPI() {
     /* ------------------------------ LOAD ------------------------------ */
 
     override suspend fun load(url: String): LoadResponse? {
-        val pageUrl = absoluteUrl(url)
+        val original = absoluteUrl(url)
+        val hostSite = siteOf(original)
+        val start = when {
+            hostSite == Site.PRIMARY && primaryDown() -> Site.SECONDARY
+            hostSite != null -> hostSite
+            else -> preferredSite()
+        }
+
         return try {
-            if (pageUrl.contains("/ver/", true)) loadEpisodePage(pageUrl)
-            else loadSeriePage(pageUrl)
+            withSiteAt(start) { site ->
+                loadFromSite(translateUrl(original, site), site)
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            log { "LOAD ERROR $pageUrl: ${e.message}" }
+            log { "LOAD ERROR $original: ${e.message}" }
             null
         }
     }
 
-    private suspend fun loadSeriePage(pageUrl: String): LoadResponse? {
-        val html = app.get(pageUrl, headers = siteHeaders, timeout = 20).text
+    private suspend fun loadFromSite(pageUrl: String, site: Site): LoadResponse? =
+        if (pageUrl.contains("/ver/", true)) loadEpisodePage(pageUrl, site)
+        else loadSeriePage(pageUrl, site)
 
+    private suspend fun loadSeriePage(pageUrl: String, site: Site): LoadResponse? {
+        val html = fetchHtml(pageUrl, siteHeaders(site)) ?: return null
+        return when (site) {
+            Site.PRIMARY -> parsePrimarySeriePage(pageUrl, html)
+            Site.SECONDARY -> parseSecondarySeriePage(pageUrl, html)
+        }
+    }
+
+    private suspend fun parsePrimarySeriePage(pageUrl: String, html: String): LoadResponse? {
         val title = RX_H1.find(html)?.groupValues?.get(1)?.let { cleanText(it) }
             ?: pageUrl.substringAfterLast("/").replace('-', ' ')
-            ?: return null
+
+        val poster = RX_OG_IMAGE.find(html)?.groupValues?.getOrNull(1)
+            ?: RX_DATA_SRC.find(html)?.groupValues?.getOrNull(1)
+
+        val plot = RX_PRIMARY_PLOT.find(html)?.groupValues?.getOrNull(1)
+            ?.let { cleanText(it) }
+            ?.takeIf { it.isNotBlank() }
+            ?: RX_META_DESC.find(html)?.groupValues?.getOrNull(1)?.let { cleanText(it) }
+
+        val year = RX_AIR_DATE.find(html)?.groupValues?.getOrNull(1)
+            ?.let { RX_YEAR.find(it)?.value?.toIntOrNull() }
+
+        val tags = RX_PRIMARY_GENRE.findAll(html)
+            .map { cleanText(it.groupValues[1]) }
+            .filter { it.isNotBlank() }
+            .toList()
+
+        val episodes = loadPrimaryEpisodes(pageUrl, html)
+
+        log { "PRIMARY LOAD $title episodes=${episodes.size} poster=$poster" }
+        return newTvSeriesLoadResponse(title, pageUrl, TvType.Anime, episodes) {
+            this.posterUrl = poster
+            this.plot = plot
+            this.year = year
+            this.tags = tags
+        }
+    }
+
+    private suspend fun loadPrimaryEpisodes(pageUrl: String, html: String): List<Episode> {
+        val dt = RX_PRIMARY_DT.find(html)?.value
+        val id = dt?.let { RX_DATA_I.find(it)?.groupValues?.getOrNull(1) }
+        val slug = dt?.let { RX_DATA_U.find(it)?.groupValues?.getOrNull(1) }
+        val total = dt?.let { RX_DATA_E.find(it)?.groupValues?.getOrNull(1)?.toIntOrNull() } ?: 0
+
+        val found = LinkedHashMap<Int, String>()
+
+        fun collect(source: String) {
+            for (match in RX_HREF_VER.findAll(source)) {
+                val url = absoluteUrlFor(match.groupValues[1], Site.PRIMARY)
+                val number = RX_EP_NUMBER.find(url.substringAfterLast("/").substringBefore("?"))
+                    ?.groupValues?.getOrNull(1)?.toIntOrNull()
+                    ?: continue
+                found.putIfAbsent(number, url)
+            }
+        }
+
+        if (!id.isNullOrBlank() && !slug.isNullOrBlank()) {
+            val pages = if (total > 50) minOf((total + 49) / 50, 20) else 1
+            for (page in 1..pages) {
+                val response = app.post(
+                    "$PRIMARY_BASE/ajax_pagination",
+                    headers = formHeaders(Site.PRIMARY, pageUrl),
+                    data = mapOf(
+                        "acc" to "episodes",
+                        "i" to id,
+                        "u" to slug,
+                        "p" to page.toString()
+                    ),
+                    timeout = 20
+                )
+                if (response.code !in 200..299) throw SiteException("episodes HTTP ${response.code}")
+                collect(response.text)
+            }
+        }
+
+        if (found.isEmpty()) collect(html)
+
+        return found.entries.sortedBy { it.key }.map { (number, url) ->
+            newEpisode(url) {
+                this.name = "Episodio $number"
+                this.episode = number
+                this.season = 1
+            }
+        }
+    }
+
+    private suspend fun parseSecondarySeriePage(pageUrl: String, html: String): LoadResponse? {
+        val title = RX_H1.find(html)?.groupValues?.get(1)?.let { cleanText(it) }
+            ?: pageUrl.substringAfterLast("/").replace('-', ' ')
 
         val poster = RX_OG_IMAGE.find(html)?.groupValues?.getOrNull(1)
             ?: RX_DATA_SRC.find(html)?.groupValues?.getOrNull(1)
@@ -346,24 +644,35 @@ class MonosChinosProvider : MainAPI() {
         val id = RX_AJAX.find(html)?.groupValues?.getOrNull(1)
         if (!id.isNullOrBlank()) {
             try {
-                val info = JSONObject(app.get("$mainUrl/ajax/ajax_pagination/$id", headers = ajaxHeaders, timeout = 15).text)
-                val paginateUrl = info.optString("paginate_url").replace("\\/", "/")
-                if (paginateUrl.isNotBlank()) {
-                    val capsJson = app.get(paginateUrl, headers = ajaxHeaders, timeout = 15).text
-                    val caps = JSONObject(capsJson).optJSONArray("caps")
-                    if (caps != null) {
-                        for (i in 0 until caps.length()) {
-                            val cap = caps.optJSONObject(i) ?: continue
-                            val number = cap.optInt("episodio", 0)
-                            val epUrl = cap.optString("url").replace("\\/", "/")
-                            if (number <= 0 || epUrl.isBlank()) continue
-                            episodes.add(
-                                newEpisode(absoluteUrl(epUrl)) {
-                                    this.name = "Episodio $number"
-                                    this.episode = number
-                                    this.season = 1
-                                }
-                            )
+                val infoHtml = fetchHtml(
+                    "${Site.SECONDARY.base}/ajax/ajax_pagination/$id",
+                    ajaxHeaders(Site.SECONDARY, pageUrl),
+                    15
+                )
+                if (infoHtml != null) {
+                    val info = JSONObject(infoHtml)
+                    val paginateUrl = info.optString("paginate_url").replace("\\/", "/")
+                    if (paginateUrl.isNotBlank()) {
+                        val capsJson = fetchHtml(
+                            absoluteUrlFor(paginateUrl, Site.SECONDARY),
+                            ajaxHeaders(Site.SECONDARY, pageUrl),
+                            15
+                        )
+                        val caps = capsJson?.let { JSONObject(it).optJSONArray("caps") }
+                        if (caps != null) {
+                            for (i in 0 until caps.length()) {
+                                val cap = caps.optJSONObject(i) ?: continue
+                                val number = cap.optInt("episodio", 0)
+                                val epUrl = cap.optString("url").replace("\\/", "/")
+                                if (number <= 0 || epUrl.isBlank()) continue
+                                episodes.add(
+                                    newEpisode(absoluteUrlFor(epUrl, Site.SECONDARY)) {
+                                        this.name = "Episodio $number"
+                                        this.episode = number
+                                        this.season = 1
+                                    }
+                                )
+                            }
                         }
                     }
                 }
@@ -375,11 +684,13 @@ class MonosChinosProvider : MainAPI() {
         }
 
         if (episodes.isEmpty()) {
-            val first = RX_HREF_ANY.find(html)?.groupValues?.getOrNull(1)
-            if (!first.isNullOrBlank() && first.contains("/ver/", true)) {
-                val num = Regex("""-episodio-(\d+)""", OPT_I).find(first)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 1
+            val first = RX_HREF_VER.find(html)?.groupValues?.getOrNull(1)
+                ?: RX_HREF_ANY.find(html)?.groupValues?.getOrNull(1)?.takeIf { it.contains("/ver/", true) }
+            if (!first.isNullOrBlank()) {
+                val url = absoluteUrlFor(first, Site.SECONDARY)
+                val num = Regex("""-episodio-(\d+)""", OPT_I).find(url)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 1
                 episodes.add(
-                    newEpisode(absoluteUrl(first)) {
+                    newEpisode(url) {
                         this.name = "Episodio $num"
                         this.episode = num
                         this.season = 1
@@ -388,7 +699,7 @@ class MonosChinosProvider : MainAPI() {
             }
         }
 
-        log { "LOAD $title episodes=${episodes.size} poster=$poster" }
+        log { "SECONDARY LOAD $title episodes=${episodes.size} poster=$poster" }
         return newTvSeriesLoadResponse(title, pageUrl, TvType.Anime, episodes) {
             this.posterUrl = poster
             this.plot = plot
@@ -397,13 +708,20 @@ class MonosChinosProvider : MainAPI() {
         }
     }
 
-    private suspend fun loadEpisodePage(pageUrl: String): LoadResponse? {
-        val html = app.get(pageUrl, headers = siteHeaders, timeout = 20).text
-        val animeUrl = RX_HREF_ANIME.find(html)?.groupValues?.get(1)?.let { absoluteUrl(it) } ?: mainUrl
+    private suspend fun loadEpisodePage(pageUrl: String, site: Site): LoadResponse? {
+        val html = fetchHtml(pageUrl, siteHeaders(site)) ?: return null
+        val animeUrl = RX_HREF_ANIME.find(html)?.groupValues?.get(1)
+            ?.let { absoluteUrlFor(it, site) }
+            ?: site.base
         val number = Regex("""-episodio-(\d+)""", OPT_I).find(pageUrl)?.groupValues?.getOrNull(1)?.toIntOrNull()
-            ?: Regex("""Capítulo\s*(\d+)""", OPT_I).find(cleanText(html))?.groupValues?.getOrNull(1)?.toIntOrNull()
+            ?: Regex("""(?:cap[ií]tulo|episodio)\s*(\d+)""", OPT_I)
+                .find(cleanText(html))?.groupValues?.getOrNull(1)?.toIntOrNull()
             ?: 1
         val title = RX_H1.find(html)?.groupValues?.get(1)?.let { cleanText(it) }
+            ?.replace(Regex("""^Ver\s+""", OPT_I), "")
+            ?.replace(Regex("""\s*-\s*\d+\s*$"""), "")
+            ?.trim()
+            ?.takeIf { it.isNotBlank() }
             ?: "Episodio $number"
 
         val episode = newEpisode(pageUrl) {
@@ -424,40 +742,27 @@ class MonosChinosProvider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        val pageUrl = absoluteUrl(data)
-        val html = try {
-            app.get(pageUrl, headers = siteHeaders, timeout = 20).text
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            log { "LOAD_LINKS page ERROR: ${e.message}" }
-            return false
+        val original = absoluteUrl(data)
+        val hostSite = siteOf(original)
+        val start = when {
+            hostSite == Site.PRIMARY && primaryDown() -> Site.SECONDARY
+            hostSite != null -> hostSite
+            else -> preferredSite()
         }
 
-        val embeds = RX_PLAYER.findAll(html)
-            .map { it.groupValues[1].trim() }
-            .distinct()
-            .mapNotNull { encoded ->
-                try {
-                    val decoded = String(AndroidBase64.decode(encoded, AndroidBase64.DEFAULT), Charsets.UTF_8)
-                    decodeEntities(decoded).trim().takeIf { it.startsWith("http", true) }
-                } catch (e: Exception) {
-                    encoded.takeIf { it.startsWith("http", true) }
-                }
-            }
-            .distinct()
-            .toList()
+        val result = fetchEmbedsWithFallback(original, start)
+        log { "LOAD_LINKS embeds=${result.urls.size} page=${result.pageUrl}" }
+        if (result.urls.isEmpty()) return false
 
-        log { "LOAD_LINKS embeds=${embeds.size} page=$pageUrl" }
-        if (embeds.isEmpty()) return false
+        mainUrl = siteOf(result.pageUrl)?.base ?: mainUrl
 
         val sink = LinkSink(callback)
         coroutineScope {
-            embeds.map { embed ->
+            result.urls.map { embed ->
                 async {
                     try {
                         withTimeoutOrNull(SOURCE_TIMEOUT_MS) {
-                            resolveSource(embed, pageUrl, sink, subtitleCallback)
+                            resolveSource(embed, result.pageUrl, sink, subtitleCallback)
                         }
                     } catch (e: CancellationException) {
                         throw e
@@ -471,6 +776,79 @@ class MonosChinosProvider : MainAPI() {
         log { "LOAD_LINKS final links=${sink.count}" }
         return sink.count > 0
     }
+
+    private suspend fun fetchEmbedsWithFallback(original: String, start: Site): EmbedsResult {
+        val firstUrl = translateUrl(original, start)
+        mainUrl = start.base
+
+        val first = try {
+            fetchEmbeds(firstUrl, start)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            log { "LOAD_LINKS ${start.name} FAIL: ${e.message}" }
+            if (start == Site.PRIMARY) markPrimaryFailed()
+            null
+        }
+
+        if (first == null) return EmbedsResult(emptyList(), firstUrl)
+        if (first.isNotEmpty()) {
+            if (start == Site.PRIMARY) markPrimaryOk()
+            return EmbedsResult(first, firstUrl)
+        }
+
+        val second = start.other
+        val secondUrl = translateUrl(original, second)
+        mainUrl = second.base
+        return try {
+            val value = fetchEmbeds(secondUrl, second)
+            if (second == Site.PRIMARY) markPrimaryOk()
+            EmbedsResult(value.orEmpty(), secondUrl)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            log { "LOAD_LINKS ${second.name} FAIL: ${e.message}" }
+            EmbedsResult(emptyList(), secondUrl)
+        }
+    }
+
+    private suspend fun fetchEmbeds(pageUrl: String, site: Site): List<String>? {
+        val html = fetchHtml(pageUrl, siteHeaders(site), 20) ?: return null
+        return when (site) {
+            Site.PRIMARY -> primaryEmbeds(pageUrl, html)
+            Site.SECONDARY -> decodePlayers(html)
+        }
+    }
+
+    private suspend fun primaryEmbeds(pageUrl: String, html: String): List<String> {
+        val encrypt = RX_PRIMARY_ENCRYPT.find(html)?.groupValues?.getOrNull(1)
+        if (!encrypt.isNullOrBlank()) {
+            val response = app.post(
+                "$PRIMARY_BASE/ajax_pagination",
+                headers = formHeaders(Site.PRIMARY, pageUrl),
+                data = mapOf("acc" to "opt", "i" to encrypt),
+                timeout = 20
+            )
+            if (response.code !in 200..299) throw SiteException("opt HTTP ${response.code}")
+            return decodePlayers(response.text)
+        }
+        return decodePlayers(html)
+    }
+
+    private fun decodePlayers(html: String): List<String> =
+        RX_PLAYER.findAll(html)
+            .map { it.groupValues[1].trim() }
+            .distinct()
+            .mapNotNull { encoded ->
+                try {
+                    val decoded = String(AndroidBase64.decode(encoded, AndroidBase64.DEFAULT), Charsets.UTF_8)
+                    decodeEntities(decoded).trim().takeIf { it.startsWith("http", true) }
+                } catch (e: Exception) {
+                    encoded.takeIf { it.startsWith("http", true) }
+                }
+            }
+            .distinct()
+            .toList()
 
     private suspend fun resolveSource(
         url: String,
@@ -1147,10 +1525,6 @@ class MonosChinosProvider : MainAPI() {
         )
     }
 
-    private fun absoluteUrl(href: String): String = when {
-        href.startsWith("http", true) -> href
-        href.startsWith("//") -> "https:$href"
-        href.startsWith("/") -> "$mainUrl$href"
-        else -> "$mainUrl/$href"
-    }
+    private fun absoluteUrl(href: String): String =
+        absoluteUrlFor(href, siteOf(mainUrl) ?: preferredSite())
 }
