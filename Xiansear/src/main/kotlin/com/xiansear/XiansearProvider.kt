@@ -730,31 +730,68 @@ class XiansearProvider : MainAPI() {
                 val body = get("$WEB/api/wyvern/meta?episodeId=$episodeId&i=$i", "$WEB/")
                     ?: continue
                 val obj = JSONObject(body)
-                if (!obj.optBoolean("ok", true)) continue
+                if (obj.has("ok") && !obj.optBoolean("ok", true)) {
+                    log("WYVERN | not ok | i=$i | reason=${obj.optString("reason").ifBlank { obj.optString("error") }}")
+                    continue
+                }
 
-                val hls = obj.optString("hls").trim()
-                if (hls.isNotEmpty()) {
-                    absolute(hls)?.let { streamUrl ->
-                        val title = obj.optString("title").trim()
-                        val label = if (total > 1) {
-                            "Wyvern ${title.ifBlank { "v${i + 1}" }}"
-                        } else {
-                            "Wyvern"
-                        }
+                val title = obj.optString("title").trim()
+                val baseLabel = if (total > 1) "Wyvern ${title.ifBlank { "v${i + 1}" }}" else "Wyvern"
+                val wyvernHeaders = mapOf("Referer" to "$WEB/", "Origin" to WEB)
+
+                // Prefer explicit quality map/list when present (gives real max quality).
+                var emittedQuality = false
+                val sources = obj.optJSONArray("sources") ?: obj.optJSONArray("qualities")
+                if (sources != null) {
+                    for (j in 0 until sources.length()) {
+                        val item = sources.opt(j)
+                        val sObj = item as? JSONObject
+                        val rawUrl = when {
+                            sObj != null -> listOf("url", "src", "file", "hls").firstNotNullOfOrNull { k ->
+                                sObj.optString(k).trim().takeIf { it.isNotEmpty() }
+                            }
+                            item is String -> item.trim().takeIf { it.isNotEmpty() }
+                            else -> null
+                        } ?: continue
+                        val streamUrl = absolute(rawUrl) ?: continue
+                        val qLabel = sObj?.optString("label")?.trim().takeIf { !it.isNullOrEmpty() }
+                            ?: sObj?.optString("quality")?.trim().takeIf { !it.isNullOrEmpty() }
+                            ?: sObj?.optInt("height")?.takeIf { h -> h > 0 }?.let { "${it}p" }
+                        val isM3u8 = streamUrl.contains(".m3u8", true) || (sObj?.optString("type")?.contains("mpegurl", true) == true)
                         links.add(LinkSpec(
-                            label = label,
+                            label = listOfNotNull(baseLabel, qLabel).joinToString(" "),
                             url = streamUrl,
-                            type = ExtractorLinkType.M3U8,
-                            headers = mapOf("Referer" to "$WEB/", "Origin" to WEB)
+                            type = if (isM3u8) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO,
+                            headers = wyvernHeaders
                         ))
+                        emittedQuality = true
                     }
                 }
 
-                val subtitleArray = obj.optJSONArray("subtitles")
+                // Fallback: single master/stream field (master m3u8 keeps all qualities).
+                if (!emittedQuality) {
+                    val hls = listOf("hls", "m3u8", "url", "file", "stream")
+                        .firstNotNullOfOrNull { k -> obj.optString(k).trim().takeIf { it.isNotEmpty() } }
+                    if (!hls.isNullOrEmpty()) {
+                        absolute(hls)?.let { streamUrl ->
+                            val isM3u8 = streamUrl.contains(".m3u8", true) || obj.optString("type").contains("mpegurl", true)
+                            links.add(LinkSpec(
+                                label = baseLabel,
+                                url = streamUrl,
+                                type = if (isM3u8) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO,
+                                headers = wyvernHeaders
+                            ))
+                        }
+                    }
+                }
+
+                val subtitleArray = obj.optJSONArray("subtitles") ?: obj.optJSONArray("tracks")
                 if (subtitleArray != null) {
                     for (j in 0 until subtitleArray.length()) {
                         val sub = subtitleArray.optJSONObject(j) ?: continue
-                        val subUrl = absolute(sub.optString("src")) ?: continue
+                        val subUrl = absolute(sub.optString("src").ifBlank { sub.optString("file") }) ?: continue
+                        val kind = sub.optString("kind").trim()
+                        if (kind.isNotEmpty() && kind != "subtitles" && kind != "captions") continue
                         val label = sub.optString("label").trim().ifBlank { "Español" }
                         subtitles.add(SubtitleSpec(label, subUrl))
                     }
@@ -1080,15 +1117,22 @@ class XiansearProvider : MainAPI() {
             val href = rawHref.substringBefore('?').substringBefore('#')
             if (href.length <= "/ver/donghua/".length || !seen.add(href)) continue
 
-            val image = anchor.selectFirst("img")
-            val poster = imageUrl(image)
+            // The episodes page now includes small per-episode rows and "+N más"
+            // links inside each card; those have no poster and pollute the feed.
+            // Keep only real episode cards (they link to a temporada and carry an image).
+            if (!href.contains("/temporada-")) continue
+            val image = anchor.selectFirst("img") ?: continue
+            val poster = imageUrl(image) ?: continue
+
             val cardText = anchor.text().trim()
             val title = anchor.attr("title").trim()
-                .ifBlank { image?.attr("alt")?.trim().orEmpty() }
+                .ifBlank { image.attr("alt").trim() }
                 .ifBlank { anchor.selectFirst("p")?.text()?.trim().orEmpty() }
                 .ifBlank { anchor.selectFirst("h3")?.text()?.trim().orEmpty() }
                 .ifBlank { cardText }
             if (title.isBlank()) continue
+            // Guard against stray labels like "+12 más".
+            if (Regex("""^\+?\s*\d+\s*m[aá]s\s*→?$""", RegexOption.IGNORE_CASE).matches(title)) continue
 
             val episode = Regex("""episodio-(\d+)""").find(href)?.groupValues?.getOrNull(1)
             val displayName = when {
@@ -1178,17 +1222,28 @@ class XiansearProvider : MainAPI() {
     }
 
     private fun parseSources(flight: String): List<PlayerSource> {
-        val sources = jsonArrayAfter(flight, "\"sources\":") ?: return emptyList()
+        val sources = jsonArrayAfter(flight, "\"sources\":")
+            ?: jsonArrayAfter(flight, "\"players\":")
+            ?: jsonArrayAfter(flight, "\"servers\":")
+            ?: return emptyList()
         val out = ArrayList<PlayerSource>(sources.length())
 
         for (i in 0 until sources.length()) {
             val source = sources.optJSONObject(i) ?: continue
             val url = source.optString("url").trim()
+                .ifBlank { source.optString("src").trim() }
+                .ifBlank { source.optString("embed").trim() }
+                .ifBlank { source.optString("iframe").trim() }
             val kind = source.optString("kind").trim()
+                .ifBlank { source.optString("type").trim() }
+                .ifBlank { source.optString("provider").trim() }
             val label = source.optString("label").trim()
+                .ifBlank { source.optString("name").trim() }
                 .ifBlank { source.optString("id").trim() }
                 .ifBlank { "Servidor" }
             val count = source.optInt("wyvernCount", 1).coerceAtLeast(1)
+            // Skip empty non-wyvern entries; wyvern can be resolved by episodeId.
+            if (url.isEmpty() && !kind.equals("wyvern", true)) continue
             out.add(PlayerSource(label, url, kind, count))
         }
 
@@ -1523,6 +1578,9 @@ class XiansearProvider : MainAPI() {
                 }
             }
         }
+        // Keep direct image URLs. Local /event/ assets are valid on xiansear.net.
+        // Only drop unresolved Next.js internal paths.
+        if (url.startsWith("$WEB/_next/")) return null
         return url
     }
 }
