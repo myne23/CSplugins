@@ -100,8 +100,8 @@ class PelisGoProvider : MainAPI() {
                 ?: img?.attr("alt")?.trim()?.takeIf { it.isNotBlank() }
                 ?: slugToTitle(href.substringAfterLast('/'))
 
-            val poster = img?.let { el ->
-                val src = el.attr("src").ifBlank { el.attr("data-src") }
+            val poster = if (img == null) null else {
+                val src = img.attr("src").ifBlank { img.attr("data-src") }
                 if (src.isBlank()) null else fixUrl(decodeNextUrl(src))
             }
 
@@ -143,8 +143,8 @@ class PelisGoProvider : MainAPI() {
             val title = a.selectFirst("h3")?.text()?.trim()
                 ?: img?.attr("alt")?.trim()?.takeIf { it.isNotBlank() }
                 ?: slugToTitle(href.substringAfterLast('/'))
-            val poster = img?.let { el ->
-                val src = el.attr("src").ifBlank { el.attr("data-src") }
+            val poster = if (img == null) null else {
+                val src = img.attr("src").ifBlank { img.attr("data-src") }
                 if (src.isBlank()) null else fixUrl(decodeNextUrl(src))
             }
             val year = Regex("\\b(19|20)\\d{2}\\b").find(a.text())?.value?.toIntOrNull()
