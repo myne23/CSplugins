@@ -395,20 +395,21 @@ class PelisGoProvider : MainAPI() {
                     emitOkru(url, name, referer, subtitleCallback, callback)
                 }
                 else -> {
-                    var emitted = false
+                    val collected = ArrayList<com.lagradost.cloudstream3.utils.ExtractorLink>()
                     runCatching {
-                        loadExtractor(url, referer, subtitleCallback) { link ->
-                            emitted = true
-                            callback(link)
+                        loadExtractor(url, referer, subtitleCallback) { link -> collected.add(link) }
+                    }
+                    if (collected.isEmpty()) {
+                        runCatching {
+                            loadExtractor(url, "$mainUrl/", subtitleCallback) { link -> collected.add(link) }
                         }
                     }
-                    if (!emitted) {
-                        runCatching {
-                            loadExtractor(url, "$mainUrl/", subtitleCallback) { link ->
-                                emitted = true
-                                callback(link)
-                            }
-                        }
+                    val hasVoeHls = collected.any { it.name.contains("voe", true) && (it.url.contains(".m3u8", true) || it.type == ExtractorLinkType.M3U8) }
+                    val filtered = if (hasVoeHls) collected.filterNot { it.name.contains("voe", true) && it.name.contains("mp4", true) } else collected
+                    var emitted = false
+                    for (link in filtered) {
+                        callback(link)
+                        emitted = true
                     }
                     if (!emitted) {
                         callback(
@@ -838,7 +839,7 @@ class PelisGoProvider : MainAPI() {
         return count
     }
 
-    private fun solveBysePow(nonce: String, difficulty: Int): String? {
+    private suspend fun solveBysePow(nonce: String, difficulty: Int): String? {
         if (difficulty < 0 || difficulty > 32) return null
         if (difficulty <= 0) return "0"
         val started = System.nanoTime()
@@ -846,6 +847,7 @@ class PelisGoProvider : MainAPI() {
         while (counter < 200000 && (System.nanoTime() - started) / 1000000 < 14000) {
             if (byseLeadingZeroBits(byseWorkHash("$nonce:$counter")) >= difficulty) return counter.toString()
             counter++
+            if (counter % 256 == 0) kotlinx.coroutines.yield()
         }
         return null
     }
