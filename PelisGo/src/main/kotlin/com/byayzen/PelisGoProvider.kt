@@ -609,25 +609,302 @@ class PelisGoProvider : MainAPI() {
                 callback(link)
             }
         }
-        if (emitted) return true
-        runCatching {
-            loadExtractor(embedUrl, "$mainUrl/", subtitleCallback) { link ->
-                emitted = true
-                callback(link)
+        if (!emitted) {
+            runCatching {
+                loadExtractor(embedUrl, "$mainUrl/", subtitleCallback) { link ->
+                    emitted = true
+                    callback(link)
+                }
             }
         }
-        if (emitted) return true
-        callback(
-            newExtractorLink(
-                source = this.name,
-                name = "$name (embed)",
-                url = embedUrl,
-                type = INFER_TYPE
-            ) {
-                this.referer = referer.ifBlank { "$mainUrl/" }
-                this.quality = quality
+        if (!emitted) {
+            emitted = runCatching { emitFilemoonByse(embedUrl, name, quality, referer, callback) }.getOrDefault(false)
+        }
+        if (!emitted) {
+            callback(
+                newExtractorLink(
+                    source = this.name,
+                    name = "$name (embed)",
+                    url = embedUrl,
+                    type = INFER_TYPE
+                ) {
+                    this.referer = referer.ifBlank { "$mainUrl/" }
+                    this.quality = quality
+                }
+            )
+            emitted = true
+        }
+        return emitted
+    }
+
+    // -----------------------
+    // Filemoon / Byse resolver
+    // -----------------------
+    private fun b64DecodeUrlSafe(value: String): ByteArray {
+        val normalized = value.replace('-', '+').replace('_', '/')
+        val pad = (4 - normalized.length % 4) % 4
+        return java.util.Base64.getDecoder().decode(normalized + "=".repeat(pad))
+    }
+
+    private fun b64EncodeUrlSafe(value: ByteArray): String =
+        java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(value)
+
+    private fun sha256Bytes(value: String): ByteArray =
+        java.security.MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8))
+
+    private fun rotl(v: Int, n: Int): Int = Integer.rotateLeft(v, n)
+
+    private fun byseMix(state: IntArray) {
+        state[0] += state[1]; state[3] = rotl(state[3] xor state[0], 16)
+        state[2] += state[3]; state[1] = rotl(state[1] xor state[2], 12)
+        state[0] += state[1]; state[3] = rotl(state[3] xor state[0], 8)
+        state[2] += state[3]; state[1] = rotl(state[1] xor state[2], 7)
+    }
+
+    private fun byseWorkHash(input: String): IntArray {
+        val state = intArrayOf(1779033703, 3144134277L.toInt(), 1013904242, 2773480762L.toInt())
+        val memory = IntArray(512)
+        for (ch in input) { state[0] = rotl(state[0] + ch.code, 7); byseMix(state) }
+        repeat(8) { byseMix(state) }
+        for (i in 0 until 512) { byseMix(state); memory[i] = state[0] xor state[2] }
+        repeat(2) {
+            for (i in 0 until 512) {
+                val a = memory[i] and 511
+                var c = memory[i] + memory[a]
+                c = rotl(c, 13)
+                c = c xor (memory[(i + 1) and 511] * 2654435761L.toInt())
+                memory[i] = c
+                state[0] = state[0] xor c
+                byseMix(state)
             }
+        }
+        return IntArray(8) { i ->
+            byseMix(state)
+            var v = state[0]
+            for (j in i * 64 until (i + 1) * 64) {
+                val d = memory[j]; v += d; v = rotl(v, 5); v = v xor (d * 2246822519L.toInt())
+            }
+            v xor state[2]
+        }
+    }
+
+    private fun byseLeadingZeroBits(words: IntArray): Int {
+        var count = 0
+        for (w in words) {
+            if (w == 0) count += 32 else return count + Integer.numberOfLeadingZeros(w)
+        }
+        return count
+    }
+
+    private fun solveBysePow(nonce: String, difficulty: Int): String? {
+        if (difficulty < 0 || difficulty > 32) return null
+        if (difficulty <= 0) return "0"
+        val started = System.nanoTime()
+        var counter = 0
+        while (counter < 200000 && (System.nanoTime() - started) / 1000000 < 14000) {
+            if (byseLeadingZeroBits(byseWorkHash("$nonce:$counter")) >= difficulty) return counter.toString()
+            counter++
+        }
+        return null
+    }
+
+    private fun byseFixedUnsigned(value: java.math.BigInteger): ByteArray {
+        val raw = value.toByteArray().let { if (it.size > 32 && it[0] == 0.toByte()) it.copyOfRange(1, it.size) else it }
+        val out = ByteArray(32)
+        val copy = raw.takeLast(32).toByteArray()
+        System.arraycopy(copy, 0, out, 32 - copy.size, copy.size)
+        return out
+    }
+
+    private fun byseDerToP1363(der: ByteArray): ByteArray {
+        var off = 0
+        if (der.isEmpty() || der[off++].toInt() != 0x30) error("bad der")
+        var seqLen = der[off++].toInt() and 0xff
+        if (seqLen and 0x80 != 0) { val n = seqLen and 0x7f; seqLen = 0; repeat(n) { seqLen = (seqLen shl 8) or (der[off++].toInt() and 0xff) } }
+        if (der[off++].toInt() != 0x02) error("bad r")
+        val rLen = der[off++].toInt() and 0xff
+        val r = der.copyOfRange(off, off + rLen); off += rLen
+        if (der[off++].toInt() != 0x02) error("bad s")
+        val sLen = der[off++].toInt() and 0xff
+        val ss = der.copyOfRange(off, off + sLen)
+        fun fit(bytes: ByteArray): ByteArray {
+            val u = if (bytes.size > 32 && bytes[0] == 0.toByte()) bytes.copyOfRange(1, bytes.size) else bytes
+            return ByteArray(32).also { out -> val v = u.takeLast(32).toByteArray(); System.arraycopy(v, 0, out, 32 - v.size, v.size) }
+        }
+        return fit(r) + fit(ss)
+    }
+
+    private suspend fun emitFilemoonByse(
+        embedUrl: String,
+        name: String,
+        quality: Int,
+        referer: String,
+        callback: (ExtractorLink) -> Unit
+    ): Boolean {
+        val uri = runCatching { java.net.URI(embedUrl) }.getOrNull() ?: return false
+        val code = Regex("""/(?:e|embed|sovm9|boh)/([a-z0-9_-]+)""", RegexOption.IGNORE_CASE)
+            .find(uri.path.orEmpty())?.groupValues?.getOrNull(1) ?: return false
+        val ua = "Mozilla/5.0 (Linux; Android 6.0.1; SM-G5510 Build/MMB29M) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/59.0.3071.125 Mobile Safari/537.36 SamsungBrowser/7.2"
+        val pageHeaders = mapOf("User-Agent" to ua, "Referer" to referer.ifBlank { "$mainUrl/" })
+        val page = app.get(embedUrl, headers = pageHeaders, timeout = 12)
+        if (page.code !in 200..399) return false
+        val pageUrl = page.url.ifBlank { embedUrl }
+        val origin = runCatching { java.net.URI(pageUrl).let { "${it.scheme}://${it.authority}" } }.getOrDefault("${uri.scheme}://${uri.authority}")
+        val pagePath = runCatching { java.net.URI(pageUrl).path.orEmpty() }.getOrDefault(uri.path.orEmpty())
+        val embedMode = Regex("""/(?:e|embed|sovm9|boh)/""", RegexOption.IGNORE_CASE).containsMatchIn(pagePath)
+        val apiPrefix = "$origin/api/videos/$code" + if (embedMode) "/embed" else ""
+        val headers = pageHeaders + mapOf(
+            "Origin" to origin,
+            "Referer" to pageUrl,
+            "X-Embed-Origin" to mainUrl,
+            "X-Embed-Referer" to "$mainUrl/",
+            "X-Embed-Parent" to embedUrl
         )
-        return true
+
+        val settingsResp = app.get("$apiPrefix/settings", headers = headers, timeout = 12)
+        if (settingsResp.code !in 200..299) return false
+        val settings = runCatching { JSONObject(settingsResp.text) }.getOrNull() ?: return false
+
+        var fingerprint: JSONObject? = null
+        var captchaToken = ""
+        if (settings.optBoolean("captcha_required", false)) {
+            val challengeResp = app.post(
+                "$origin/api/videos/access/challenge",
+                headers = headers + mapOf("Content-Type" to "application/json", "Accept" to "application/json"),
+                data = mapOf<String, String>(),
+                timeout = 15
+            )
+            val challenge = runCatching { JSONObject(challengeResp.text) }.getOrNull() ?: return false
+            val nonce = challenge.optString("nonce")
+            val challengeId = challenge.optString("challenge_id")
+            if (nonce.isBlank() || challengeId.isBlank()) return false
+
+            val gen = java.security.KeyPairGenerator.getInstance("EC")
+            gen.initialize(java.security.spec.ECGenParameterSpec("secp256r1"))
+            val pair = gen.generateKeyPair()
+            val publicKey = pair.public as java.security.interfaces.ECPublicKey
+            val signer = java.security.Signature.getInstance("SHA256withECDSA")
+            signer.initSign(pair.private)
+            signer.update(nonce.toByteArray(Charsets.UTF_8))
+            val signature = b64EncodeUrlSafe(byseDerToP1363(signer.sign()))
+            val random = java.security.SecureRandom().nextInt().toUInt().toLong() / 4294967295.0
+            fun fpHash(n: Double): String = b64EncodeUrlSafe(sha256Bytes(n.toString()))
+
+            val client = JSONObject()
+                .put("user_agent", ua).put("architecture", "arm").put("bitness", "32")
+                .put("platform", "Android").put("platform_version", "6.0.1").put("model", "SM-G5510")
+                .put("ua_full_version", "59.0.3071.125")
+                .put("brand_full_versions", org.json.JSONArray().put(JSONObject().put("brand", "SamsungBrowser").put("version", "7.2")))
+                .put("pixel_ratio", 1).put("screen_width", 1280).put("screen_height", 720).put("color_depth", 24)
+                .put("languages", org.json.JSONArray().put("en-US")).put("timezone", "America/New_York")
+                .put("hardware_concurrency", 4).put("device_memory", 2).put("touch_points", 1)
+                .put("canvas_hash", fpHash(random)).put("audio_hash", fpHash(random + 1))
+                .put("fonts_hash", fpHash(random + 3)).put("codecs_hash", fpHash(random + 4))
+                .put("media_devices", "ai1ao1vi3").put("pointer_type", "coarse")
+                .put("extra", JSONObject().put("vendor", "Samsung").put("appVersion", "7.2"))
+
+            val jwk = JSONObject().put("kty", "EC").put("crv", "P-256")
+                .put("x", b64EncodeUrlSafe(byseFixedUnsigned(publicKey.w.affineX)))
+                .put("y", b64EncodeUrlSafe(byseFixedUnsigned(publicKey.w.affineY)))
+                .put("ext", true).put("key_ops", org.json.JSONArray().put("verify"))
+
+            val attestPayload = JSONObject()
+                .put("viewer_id", "").put("device_id", "")
+                .put("challenge_id", challengeId).put("nonce", nonce)
+                .put("signature", signature).put("public_key", jwk)
+                .put("client", client).put("storage", JSONObject())
+                .put("attributes", JSONObject().put("entropy", "high"))
+
+            val attestResp = app.post(
+                "$origin/api/videos/access/attest",
+                headers = headers + mapOf("Content-Type" to "application/json", "Accept" to "application/json"),
+                json = com.lagradost.nicehttp.JsonAsString(attestPayload.toString()),
+                timeout = 20
+            )
+            val attest = runCatching { JSONObject(attestResp.text) }.getOrNull() ?: return false
+            if (attest.optString("token").isBlank() || attest.optString("viewer_id").isBlank() || attest.optString("device_id").isBlank()) return false
+            fingerprint = JSONObject().put("token", attest.optString("token"))
+                .put("viewer_id", attest.optString("viewer_id"))
+                .put("device_id", attest.optString("device_id"))
+            if (attest.has("confidence")) fingerprint.put("confidence", attest.opt("confidence"))
+
+            val captchaResp = app.post(
+                "$apiPrefix/captcha",
+                headers = headers + mapOf("Content-Type" to "application/json", "Accept" to "application/json"),
+                json = com.lagradost.nicehttp.JsonAsString(JSONObject().put("fingerprint", fingerprint).toString()),
+                timeout = 15
+            )
+            val captcha = runCatching { JSONObject(captchaResp.text) }.getOrNull() ?: return false
+            val powNonce = captcha.optString("pow_nonce")
+            val powToken = captcha.optString("pow_token")
+            if (powNonce.isBlank() || powToken.isBlank()) return false
+            val solution = solveBysePow(powNonce, captcha.optInt("pow_difficulty", -1)) ?: return false
+            val verifyResp = app.post(
+                "$apiPrefix/captcha/verify",
+                headers = headers + mapOf("Content-Type" to "application/json", "Accept" to "application/json"),
+                json = com.lagradost.nicehttp.JsonAsString(JSONObject().put("pow_token", powToken).put("solution", solution).put("fingerprint", fingerprint).toString()),
+                timeout = 15
+            )
+            captchaToken = runCatching { JSONObject(verifyResp.text).optString("token") }.getOrDefault("")
+            if (captchaToken.isBlank()) return false
+        }
+
+        val playbackHeaders = headers + if (captchaToken.isBlank()) emptyMap() else mapOf("X-Captcha-Token" to captchaToken)
+        val playbackBody = if (settings.optBoolean("captcha_required", false)) JSONObject().put("fingerprint", fingerprint) else JSONObject()
+        val playbackResp = app.post(
+            "$apiPrefix/playback",
+            headers = playbackHeaders + mapOf("Content-Type" to "application/json", "Accept" to "application/json"),
+            json = com.lagradost.nicehttp.JsonAsString(playbackBody.toString()),
+            timeout = 20
+        )
+        val playback = runCatching { JSONObject(playbackResp.text) }.getOrNull() ?: return false
+
+        var sources = playback.optJSONArray("sources")
+        if (sources == null) {
+            val encrypted = playback.optJSONObject("playback")
+            val parts = encrypted?.optJSONArray("key_parts")
+            if (encrypted != null && parts != null && parts.length() > 0) {
+                var keys = (0 until parts.length()).mapNotNull { parts.optString(it).takeIf { s -> s.isNotBlank() } }
+                val version = encrypted.optInt("version", 0)
+                if (version in 1..keys.size) keys = listOf(keys[version - 1], keys[keys.size - version])
+                val key = keys.flatMap { b64DecodeUrlSafe(it).toList() }.toByteArray()
+                val cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
+                cipher.init(
+                    javax.crypto.Cipher.DECRYPT_MODE,
+                    javax.crypto.spec.SecretKeySpec(key, "AES"),
+                    javax.crypto.spec.GCMParameterSpec(128, b64DecodeUrlSafe(encrypted.optString("iv")))
+                )
+                val decrypted = String(cipher.doFinal(b64DecodeUrlSafe(encrypted.optString("payload"))), Charsets.UTF_8)
+                sources = runCatching { JSONObject(decrypted).optJSONArray("sources") }.getOrNull()
+            }
+        }
+        if (sources == null || sources.length() == 0) return false
+
+        val streamHeaders = mapOf(
+            "User-Agent" to ua, "Referer" to pageUrl, "Origin" to origin,
+            "X-Embed-Origin" to mainUrl, "X-Embed-Referer" to "$mainUrl/", "X-Embed-Parent" to embedUrl
+        )
+        var emitted = false
+        for (i in 0 until sources.length()) {
+            val item = sources.optJSONObject(i) ?: continue
+            val src = item.optString("url").trim()
+            if (src.isBlank()) continue
+            val streamUrl = runCatching { java.net.URI(origin).resolve(src).toString() }.getOrDefault(src)
+            val isHls = streamUrl.contains(".m3u8", true) || streamUrl.contains(".mpd", true)
+            callback(
+                newExtractorLink(
+                    source = this.name,
+                    name = name,
+                    url = streamUrl,
+                    type = if (isHls) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
+                ) {
+                    this.referer = pageUrl
+                    this.quality = quality
+                    this.headers = streamHeaders
+                }
+            )
+            emitted = true
+        }
+        return emitted
     }
 }
