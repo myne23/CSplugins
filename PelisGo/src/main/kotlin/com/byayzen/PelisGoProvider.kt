@@ -279,13 +279,6 @@ class PelisGoProvider : MainAPI() {
         val links = json.optJSONArray("links") ?: return false
 
         val seen = HashSet<String>()
-        fun emitOnce(link: ExtractorLink): Boolean {
-            val key = link.url.trim()
-            if (key.isBlank() || !seen.add(key)) return false
-            callback(link)
-            return true
-        }
-
         var found = false
         for (i in 0 until links.length()) {
             val linkObj = links.optJSONObject(i) ?: continue
@@ -296,90 +289,91 @@ class PelisGoProvider : MainAPI() {
             val url1 = decodeNextUrl(linkObj.optString("url").trim())
             val url2 = decodeNextUrl(linkObj.optString("fallbackUrl").trim())
             val label = "$serverName [$langName] $qualityText".trim()
+            var emittedForSource = 0
+            fun emitOnce(link: ExtractorLink): Boolean {
+                val key = link.url.trim()
+                if (key.isBlank() || !seen.add(key)) return false
+                callback(link)
+                emittedForSource++
+                return true
+            }
 
-            val ok = runCatching {
-                when {
-                    isLuluHost(url1) || isLuluHost(url2) || serverName.equals("KeKi", true) || serverName.contains("lulu", true) -> {
-                        // KeKi/Lulustream: extract m3u8 from the luplay embed page (API m3u8 token is not directly usable).
-                        val embed = listOf(url2, url1).firstOrNull { isLuluHost(it) } ?: url2.ifBlank { url1 }
-                        emitLulu(embed, label, quality, subtitleCallback, ::emitOnce)
-                    }
-                    isFilemoonHost(url1) || isFilemoonHost(url2) || serverName.contains("filemoon", true) -> {
-                        val embed = listOf(url1, url2).firstOrNull { isFilemoonHost(it) } ?: url1.ifBlank { url2 }
-                        emitFilemoon(embed, label, quality, referer, subtitleCallback, ::emitOnce)
-                    }
-                    else -> {
-                        val candidates = mutableListOf<String>()
-                        if (url2.isNotBlank()) candidates.add(url2)
-                        if (url1.isNotBlank()) candidates.add(url1)
-                        var emittedAny = false
-                        for (finalUrl in candidates.distinct()) {
-                            val emitted = emitGeneric(finalUrl, label, quality, referer, subtitleCallback, ::emitOnce)
-                            if (emitted) {
-                                emittedAny = true
-                                if (finalUrl.contains(".m3u8")) break
-                            }
-                        }
-                        // Always expose at least one playable/embed option if nothing was emitted.
-                        if (!emittedAny) {
-                            val fallback = candidates.firstOrNull { it.isNotBlank() }
-                            if (!fallback.isNullOrBlank()) {
-                                emittedAny = emitOnce(
-                                    newExtractorLink(
-                                        source = this.name,
-                                        name = "$label (embed)",
-                                        url = fallback,
-                                        type = INFER_TYPE
-                                    ) {
-                                        this.referer = referer
-                                        this.quality = quality
-                                    }
-                                ) || emittedAny
-                            }
-                        }
-                        // Even if extractor callbacks were swallowed/deduped weirdly, ensure source is visible.
-                        if (!emittedAny) {
-                            val fallback = candidates.firstOrNull { it.isNotBlank() }
-                            if (!fallback.isNullOrBlank()) {
-                                callback(
-                                    newExtractorLink(
-                                        source = this.name,
-                                        name = "$label (embed)",
-                                        url = fallback,
-                                        type = INFER_TYPE
-                                    ) {
-                                        this.referer = referer
-                                        this.quality = quality
-                                    }
-                                )
-                                emittedAny = true
-                            }
-                        }
-                        emittedAny
-                    }
-                }
-            }.getOrDefault(false)
+            val isKeki = isLuluHost(url1) || isLuluHost(url2) || serverName.equals("KeKi", true) || serverName.contains("lulu", true)
+            val isFilemoon = isFilemoonHost(url1) || isFilemoonHost(url2) || serverName.contains("filemoon", true)
+            val primaryFallback = listOf(url2, url1).firstOrNull { it.isNotBlank() }.orEmpty()
 
-            // Last-resort visibility: never hide a server entry completely.
-            if (!ok) {
-                val fallback = listOf(url2, url1).firstOrNull { it.isNotBlank() }
-                if (!fallback.isNullOrBlank()) {
-                    callback(
+            // Always make the source visible first (except KeKi raw m3u8 which is not directly playable).
+            if (primaryFallback.isNotBlank() && !isKeki) {
+                runCatching {
+                    emitOnce(
                         newExtractorLink(
                             source = this.name,
                             name = "$label (embed)",
-                            url = fallback,
+                            url = primaryFallback,
                             type = INFER_TYPE
                         ) {
                             this.referer = referer
                             this.quality = quality
                         }
                     )
-                    found = true
-                    continue
+                }
+            } else if (isKeki && primaryFallback.isNotBlank()) {
+                // KeKi: show embed fallback immediately; real m3u8 may be resolved below.
+                val embed = listOf(url2, url1).firstOrNull { isLuluHost(it) } ?: primaryFallback
+                runCatching {
+                    emitOnce(
+                        newExtractorLink(
+                            source = this.name,
+                            name = "$label (embed)",
+                            url = embed,
+                            type = INFER_TYPE
+                        ) {
+                            this.referer = "$mainUrl/"
+                            this.quality = quality
+                        }
+                    )
                 }
             }
-            if (ok) found = true
+
+            // Then try to resolve a better/playable link.
+            runCatching {
+                when {
+                    isKeki -> {
+                        val embed = listOf(url2, url1).firstOrNull { isLuluHost(it) } ?: url2.ifBlank { url1 }
+                        if (embed.isNotBlank()) {
+                            emitLulu(embed, label, quality, subtitleCallback, ::emitOnce)
+                        }
+                    }
+                    isFilemoon -> {
+                        val embed = listOf(url1, url2).firstOrNull { isFilemoonHost(it) } ?: url1.ifBlank { url2 }
+                        emitFilemoon(embed, label, quality, referer, subtitleCallback, ::emitOnce)
+                    }
+                    else -> {
+                        val candidates = listOf(url2, url1).filter { it.isNotBlank() }.distinct()
+                        for (finalUrl in candidates) {
+                            emitGeneric(finalUrl, label, quality, referer, subtitleCallback, ::emitOnce)
+                        }
+                    }
+                }
+            }
+
+            // Last-resort visibility: never hide a server entry.
+            if (emittedForSource == 0 && primaryFallback.isNotBlank()) {
+                callback(
+                    newExtractorLink(
+                        source = this.name,
+                        name = "$label (embed)",
+                        url = primaryFallback,
+                        type = INFER_TYPE
+                    ) {
+                        this.referer = referer
+                        this.quality = quality
+                    }
+                )
+                emittedForSource++
+            }
+
+            if (emittedForSource > 0) found = true
         }
 
         return found
@@ -500,7 +494,32 @@ class PelisGoProvider : MainAPI() {
         if (embedUrl.isBlank()) return false
         val embedReferer = runCatching { java.net.URI(embedUrl).let { "${it.scheme}://${it.host}/" } }.getOrDefault("$mainUrl/")
 
-        // 1) Try built-in extractors first.
+        // 1) Manual unpack first (reliable for luplay/lulustream embeds used by PelisGO).
+        val manualOk = runCatching {
+            val page = app.get(
+                embedUrl,
+                headers = mapOf("User-Agent" to headers["User-Agent"].orEmpty(), "Referer" to "$mainUrl/")
+            ).text
+            val m3u8 = unpackJuicyM3u8(page)
+            if (!m3u8.isNullOrBlank()) {
+                callback(
+                    newExtractorLink(
+                        source = this.name,
+                        name = name,
+                        url = m3u8,
+                        type = ExtractorLinkType.M3U8
+                    ) {
+                        this.referer = embedReferer
+                        this.quality = quality
+                        this.headers = mapOf("User-Agent" to headers["User-Agent"].orEmpty(), "Referer" to embedReferer)
+                    }
+                )
+                true
+            } else false
+        }.getOrDefault(false)
+        if (manualOk) return true
+
+        // 2) Try built-in extractors.
         var emitted = false
         runCatching {
             loadExtractor(embedUrl, "$mainUrl/", subtitleCallback) { link ->
@@ -518,57 +537,19 @@ class PelisGoProvider : MainAPI() {
         }
         if (emitted) return true
 
-        // 2) Manual unpack (common lulustream/luplay packed player).
-        return try {
-            val page = app.get(
-                embedUrl,
-                headers = mapOf("User-Agent" to headers["User-Agent"].orEmpty(), "Referer" to "$mainUrl/")
-            ).text
-            val m3u8 = unpackJuicyM3u8(page)
-            if (m3u8.isNullOrBlank()) {
-                // last resort: expose embed
-                callback(
-                    newExtractorLink(
-                        source = this.name,
-                        name = "$name (embed)",
-                        url = embedUrl,
-                        type = INFER_TYPE
-                    ) {
-                        this.referer = embedReferer
-                        this.quality = quality
-                    }
-                )
-                true
-            } else {
-                callback(
-                    newExtractorLink(
-                        source = this.name,
-                        name = name,
-                        url = m3u8,
-                        type = ExtractorLinkType.M3U8
-                    ) {
-                        this.referer = embedReferer
-                        this.quality = quality
-                        this.headers = mapOf("User-Agent" to headers["User-Agent"].orEmpty(), "Referer" to embedReferer)
-                    }
-                )
-                true
+        // 3) Last resort: expose embed so the source is never hidden.
+        callback(
+            newExtractorLink(
+                source = this.name,
+                name = "$name (embed)",
+                url = embedUrl,
+                type = INFER_TYPE
+            ) {
+                this.referer = embedReferer
+                this.quality = quality
             }
-        } catch (_: Throwable) {
-            // never drop the source completely
-            callback(
-                newExtractorLink(
-                    source = this.name,
-                    name = "$name (embed)",
-                    url = embedUrl,
-                    type = INFER_TYPE
-                ) {
-                    this.referer = embedReferer
-                    this.quality = quality
-                }
-            )
-            true
-        }
+        )
+        return true
     }
 
     private fun unpackJuicyM3u8(html: String): String? {
