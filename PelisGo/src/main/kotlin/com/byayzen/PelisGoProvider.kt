@@ -278,6 +278,14 @@ class PelisGoProvider : MainAPI() {
         val json = runCatching { JSONObject(res.text) }.getOrNull() ?: return false
         val links = json.optJSONArray("links") ?: return false
 
+        val seen = HashSet<String>()
+        fun emitOnce(link: ExtractorLink): Boolean {
+            val key = link.url.trim()
+            if (key.isBlank() || !seen.add(key)) return false
+            callback(link)
+            return true
+        }
+
         var found = false
         for (i in 0 until links.length()) {
             val linkObj = links.optJSONObject(i) ?: continue
@@ -289,29 +297,86 @@ class PelisGoProvider : MainAPI() {
             val url2 = decodeNextUrl(linkObj.optString("fallbackUrl").trim())
             val label = "$serverName [$langName] $qualityText".trim()
 
-            val ok = when {
-                isLuluHost(url1) || isLuluHost(url2) || serverName.equals("KeKi", true) || serverName.contains("lulu", true) -> {
-                    // KeKi/Lulustream: extract m3u8 from the luplay embed page (API m3u8 token can be unusable).
-                    val embed = listOf(url2, url1).firstOrNull { isLuluHost(it) } ?: url2.ifBlank { url1 }
-                    emitLulu(embed, label, quality, subtitleCallback, callback)
-                }
-                isFilemoonHost(url1) || isFilemoonHost(url2) || serverName.contains("filemoon", true) -> {
-                    val embed = listOf(url1, url2).firstOrNull { isFilemoonHost(it) } ?: url1.ifBlank { url2 }
-                    emitFilemoon(embed, label, quality, referer, subtitleCallback, callback)
-                }
-                else -> {
-                    val candidates = mutableListOf<String>()
-                    if (url2.isNotBlank()) candidates.add(url2)
-                    if (url1.isNotBlank()) candidates.add(url1)
-                    var emittedAny = false
-                    for (finalUrl in candidates) {
-                        val emitted = emitGeneric(finalUrl, label, quality, referer, subtitleCallback, callback)
-                        if (emitted) {
-                            emittedAny = true
-                            if (finalUrl.contains(".m3u8")) break
-                        }
+            val ok = runCatching {
+                when {
+                    isLuluHost(url1) || isLuluHost(url2) || serverName.equals("KeKi", true) || serverName.contains("lulu", true) -> {
+                        // KeKi/Lulustream: extract m3u8 from the luplay embed page (API m3u8 token is not directly usable).
+                        val embed = listOf(url2, url1).firstOrNull { isLuluHost(it) } ?: url2.ifBlank { url1 }
+                        emitLulu(embed, label, quality, subtitleCallback, ::emitOnce)
                     }
-                    emittedAny
+                    isFilemoonHost(url1) || isFilemoonHost(url2) || serverName.contains("filemoon", true) -> {
+                        val embed = listOf(url1, url2).firstOrNull { isFilemoonHost(it) } ?: url1.ifBlank { url2 }
+                        emitFilemoon(embed, label, quality, referer, subtitleCallback, ::emitOnce)
+                    }
+                    else -> {
+                        val candidates = mutableListOf<String>()
+                        if (url2.isNotBlank()) candidates.add(url2)
+                        if (url1.isNotBlank()) candidates.add(url1)
+                        var emittedAny = false
+                        for (finalUrl in candidates.distinct()) {
+                            val emitted = emitGeneric(finalUrl, label, quality, referer, subtitleCallback, ::emitOnce)
+                            if (emitted) {
+                                emittedAny = true
+                                if (finalUrl.contains(".m3u8")) break
+                            }
+                        }
+                        // Always expose at least one playable/embed option if nothing was emitted.
+                        if (!emittedAny) {
+                            val fallback = candidates.firstOrNull { it.isNotBlank() }
+                            if (!fallback.isNullOrBlank()) {
+                                emittedAny = emitOnce(
+                                    newExtractorLink(
+                                        source = this.name,
+                                        name = "$label (embed)",
+                                        url = fallback,
+                                        type = INFER_TYPE
+                                    ) {
+                                        this.referer = referer
+                                        this.quality = quality
+                                    }
+                                ) || emittedAny
+                            }
+                        }
+                        // Even if extractor callbacks were swallowed/deduped weirdly, ensure source is visible.
+                        if (!emittedAny) {
+                            val fallback = candidates.firstOrNull { it.isNotBlank() }
+                            if (!fallback.isNullOrBlank()) {
+                                callback(
+                                    newExtractorLink(
+                                        source = this.name,
+                                        name = "$label (embed)",
+                                        url = fallback,
+                                        type = INFER_TYPE
+                                    ) {
+                                        this.referer = referer
+                                        this.quality = quality
+                                    }
+                                )
+                                emittedAny = true
+                            }
+                        }
+                        emittedAny
+                    }
+                }
+            }.getOrDefault(false)
+
+            // Last-resort visibility: never hide a server entry completely.
+            if (!ok) {
+                val fallback = listOf(url2, url1).firstOrNull { it.isNotBlank() }
+                if (!fallback.isNullOrBlank()) {
+                    callback(
+                        newExtractorLink(
+                            source = this.name,
+                            name = "$label (embed)",
+                            url = fallback,
+                            type = INFER_TYPE
+                        ) {
+                            this.referer = referer
+                            this.quality = quality
+                        }
+                    )
+                    found = true
+                    continue
                 }
             }
             if (ok) found = true
@@ -352,6 +417,7 @@ class PelisGoProvider : MainAPI() {
                         ) {
                             this.referer = referer
                             this.quality = quality
+                            this.headers = mapOf("User-Agent" to headers["User-Agent"].orEmpty(), "Referer" to referer)
                         }
                     )
                     true
@@ -364,7 +430,28 @@ class PelisGoProvider : MainAPI() {
                             callback(link)
                         }
                     }
-                    emitted
+                    if (!emitted) {
+                        runCatching {
+                            loadExtractor(url, "$mainUrl/", subtitleCallback) { link ->
+                                emitted = true
+                                callback(link)
+                            }
+                        }
+                    }
+                    if (!emitted) {
+                        callback(
+                            newExtractorLink(
+                                source = this.name,
+                                name = "$name (embed)",
+                                url = url,
+                                type = INFER_TYPE
+                            ) {
+                                this.referer = referer
+                                this.quality = quality
+                            }
+                        )
+                    }
+                    true
                 }
                 else -> {
                     var emitted = false
@@ -372,6 +459,14 @@ class PelisGoProvider : MainAPI() {
                         loadExtractor(url, referer, subtitleCallback) { link ->
                             emitted = true
                             callback(link)
+                        }
+                    }
+                    if (!emitted) {
+                        runCatching {
+                            loadExtractor(url, "$mainUrl/", subtitleCallback) { link ->
+                                emitted = true
+                                callback(link)
+                            }
                         }
                     }
                     if (!emitted) {
@@ -403,12 +498,22 @@ class PelisGoProvider : MainAPI() {
         callback: (ExtractorLink) -> Unit
     ): Boolean {
         if (embedUrl.isBlank()) return false
+        val embedReferer = runCatching { java.net.URI(embedUrl).let { "${it.scheme}://${it.host}/" } }.getOrDefault("$mainUrl/")
+
         // 1) Try built-in extractors first.
         var emitted = false
         runCatching {
             loadExtractor(embedUrl, "$mainUrl/", subtitleCallback) { link ->
                 emitted = true
                 callback(link)
+            }
+        }
+        if (!emitted) {
+            runCatching {
+                loadExtractor(embedUrl, embedReferer, subtitleCallback) { link ->
+                    emitted = true
+                    callback(link)
+                }
             }
         }
         if (emitted) return true
@@ -429,13 +534,12 @@ class PelisGoProvider : MainAPI() {
                         url = embedUrl,
                         type = INFER_TYPE
                     ) {
-                        this.referer = "$mainUrl/"
+                        this.referer = embedReferer
                         this.quality = quality
                     }
                 )
                 true
             } else {
-                val origin = runCatching { java.net.URI(embedUrl).let { "${it.scheme}://${it.host}/" } }.getOrDefault("$mainUrl/")
                 callback(
                     newExtractorLink(
                         source = this.name,
@@ -443,15 +547,27 @@ class PelisGoProvider : MainAPI() {
                         url = m3u8,
                         type = ExtractorLinkType.M3U8
                     ) {
-                        this.referer = origin
+                        this.referer = embedReferer
                         this.quality = quality
-                        this.headers = mapOf("User-Agent" to headers["User-Agent"].orEmpty(), "Referer" to origin)
+                        this.headers = mapOf("User-Agent" to headers["User-Agent"].orEmpty(), "Referer" to embedReferer)
                     }
                 )
                 true
             }
         } catch (_: Throwable) {
-            false
+            // never drop the source completely
+            callback(
+                newExtractorLink(
+                    source = this.name,
+                    name = "$name (embed)",
+                    url = embedUrl,
+                    type = INFER_TYPE
+                ) {
+                    this.referer = embedReferer
+                    this.quality = quality
+                }
+            )
+            true
         }
     }
 
