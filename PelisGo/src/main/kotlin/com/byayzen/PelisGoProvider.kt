@@ -292,7 +292,9 @@ class PelisGoProvider : MainAPI() {
             var emittedForSource = 0
             fun emitOnce(link: ExtractorLink): Boolean {
                 val key = link.url.trim()
-                if (key.isBlank() || !seen.add(key)) return false
+                if (key.isBlank()) return false
+                val norm = key.substringBefore("#")
+                if (!seen.add(norm)) return false
                 callback(link)
                 emittedForSource++
                 return true
@@ -300,6 +302,7 @@ class PelisGoProvider : MainAPI() {
 
             val isKeki = isLuluHost(url1) || isLuluHost(url2) || serverName.equals("KeKi", true) || serverName.contains("lulu", true)
             val isFilemoon = isFilemoonHost(url1) || isFilemoonHost(url2) || serverName.contains("filemoon", true)
+            val isOkru = listOf(url1, url2, serverName).any { it.contains("ok.ru", true) || it.contains("okru", true) || it.contains("odnoklassniki", true) }
             val fallback = listOf(url2, url1).firstOrNull { it.isNotBlank() }.orEmpty()
 
             runCatching {
@@ -312,7 +315,12 @@ class PelisGoProvider : MainAPI() {
                         val embed = listOf(url1, url2).firstOrNull { isFilemoonHost(it) } ?: fallback
                         if (embed.isNotBlank()) emitFilemoon(embed, label, quality, referer, subtitleCallback, ::emitOnce)
                     }
+                    isOkru -> {
+                        val embed = listOf(url1, url2).firstOrNull { it.contains("ok.ru", true) || it.contains("okru", true) } ?: fallback
+                        if (embed.isNotBlank()) emitOkru(embed, label, referer, subtitleCallback, ::emitOnce)
+                    }
                     else -> {
+                        // Try extractors; stop after the first candidate that actually yields links.
                         val candidates = listOf(url2, url1).filter { it.isNotBlank() }.distinct()
                         for (candidate in candidates) {
                             val before = emittedForSource
@@ -383,6 +391,9 @@ class PelisGoProvider : MainAPI() {
                     )
                     true
                 }
+                url.contains("ok.ru", true) || url.contains("okru", true) || url.contains("odnoklassniki", true) -> {
+                    emitOkru(url, name, referer, subtitleCallback, callback)
+                }
                 else -> {
                     var emitted = false
                     runCatching {
@@ -419,6 +430,216 @@ class PelisGoProvider : MainAPI() {
         } catch (_: Throwable) {
             false
         }
+    }
+
+    private suspend fun emitOkru(
+        url: String,
+        name: String,
+        referer: String,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit
+    ): Boolean {
+        var emitted = false
+        // 1) Manual parse first (gives stable HLS when available).
+        emitted = runCatching { emitOkruManual(url, name, referer, callback) }.getOrDefault(false)
+        if (emitted) return true
+
+        // 2) CloudStream built-in extractor fallback.
+        runCatching {
+            loadExtractor(url, referer, subtitleCallback) { link ->
+                emitted = true
+                callback(link)
+            }
+        }
+        if (!emitted) {
+            runCatching {
+                loadExtractor(url, "https://ok.ru/", subtitleCallback) { link ->
+                    emitted = true
+                    callback(link)
+                }
+            }
+        }
+        if (!emitted) {
+            callback(
+                newExtractorLink(
+                    source = this.name,
+                    name = "$name (embed)",
+                    url = url,
+                    type = INFER_TYPE
+                ) {
+                    this.referer = referer.ifBlank { "https://ok.ru/" }
+                    this.quality = getQualityFromName(name)
+                }
+            )
+            emitted = true
+        }
+        return emitted
+    }
+
+    private suspend fun emitOkruManual(
+        url: String,
+        name: String,
+        referer: String,
+        callback: (ExtractorLink) -> Unit
+    ): Boolean {
+        val embedUrl = when {
+            url.contains("/videoembed/") -> url
+            else -> {
+                val id = Regex("""(?:video/|videoembed/|/)(\d{6,})""").find(url)?.groupValues?.getOrNull(1)
+                if (id != null) "https://ok.ru/videoembed/$id" else url
+            }
+        }
+        val ua = headers["User-Agent"].orEmpty()
+        val okHeaders = mapOf("User-Agent" to ua, "Referer" to "https://ok.ru/", "Origin" to "https://ok.ru")
+
+        // A) Prefer metadata from embed HTML (often yields HLS master; MP4 links can be session-bound).
+        val html = runCatching {
+            app.get(
+                embedUrl,
+                headers = mapOf(
+                    "User-Agent" to ua,
+                    "Referer" to referer.ifBlank { "$mainUrl/" },
+                    "Accept" to "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8"
+                ),
+                timeout = 20
+            ).text
+        }.getOrDefault("")
+
+        fun decodeOkHtml(s: String): String = s
+            .replace("&quot;", "\"")
+            .replace("&#34;", "\"")
+            .replace("&amp;", "&")
+            .replace("\\/", "/")
+            .replace("\\u0026", "&")
+
+        val optionsRaw = Regex("""data-options\s*=\s*"([^"]+)"""", RegexOption.IGNORE_CASE).find(html)?.groupValues?.getOrNull(1)
+            ?: Regex("""data-options\s*=\s*'([^']+)'""", RegexOption.IGNORE_CASE).find(html)?.groupValues?.getOrNull(1)
+        val metadataJson = runCatching {
+            val flashvars = optionsRaw?.let { JSONObject(decodeOkHtml(it)) }?.optJSONObject("flashvars")
+            when (val raw = flashvars?.opt("metadata")) {
+                is JSONObject -> raw
+                is String -> JSONObject(decodeOkHtml(raw))
+                else -> null
+            }
+        }.getOrNull()
+
+        val hlsUrl = metadataJson?.let { m ->
+            sequenceOf(m.optString("hlsManifestUrl"), m.optString("hlsMasterPlaylistUrl"), m.optString("ondemandHls"))
+                .firstOrNull { it.startsWith("http", true) }
+        }
+        if (!hlsUrl.isNullOrBlank()) {
+            callback(
+                newExtractorLink(
+                    source = this.name,
+                    name = name,
+                    url = hlsUrl,
+                    type = ExtractorLinkType.M3U8
+                ) {
+                    this.referer = "https://ok.ru/"
+                    this.quality = getQualityFromName(name)
+                    this.headers = okHeaders
+                }
+            )
+            return true
+        }
+
+        // B) Fallback: metadata/videos from embed page HTML (and API as backup)
+        var text = html
+            .replace("&quot;", "\"")
+            .replace("&#34;", "\"")
+            .replace("&amp;", "&")
+            .replace("\\/", "/")
+        text = Regex("""\\u([0-9A-Fa-f]{4})""").replace(text) { m ->
+            val code = m.groupValues[1].toIntOrNull(16)
+            if (code != null) code.toChar().toString() else m.value
+        }
+
+        if (text.isBlank()) {
+            val res = app.get(
+            embedUrl,
+            headers = mapOf(
+                "User-Agent" to ua,
+                "Accept" to "*/*",
+                "Origin" to "https://ok.ru",
+                "Referer" to (referer.ifBlank { "https://ok.ru/" }),
+                "Sec-Fetch-Dest" to "empty",
+                "Sec-Fetch-Mode" to "cors",
+                "Sec-Fetch-Site" to "cross-site"
+            ),
+            timeout = 20
+        )
+            if (res.code !in 200..299) return false
+            text = res.text
+                .replace("&quot;", "\"")
+                .replace("&#34;", "\"")
+                .replace("&amp;", "&")
+                .replace("\\/", "/")
+            text = Regex("""\\u([0-9A-Fa-f]{4})""").replace(text) { m ->
+                val code = m.groupValues[1].toIntOrNull(16)
+                if (code != null) code.toChar().toString() else m.value
+            }
+        }
+
+        var emitted = false
+        val videosRaw = Regex(""""videos"\s*:\s*(\[[^\]]*])""").find(text)?.groupValues?.getOrNull(1)
+        if (videosRaw != null) {
+            val videos = runCatching { org.json.JSONArray(videosRaw) }.getOrNull()
+            if (videos != null) {
+                val best = ArrayList<Pair<Int, String>>()
+                for (i in 0 until videos.length()) {
+                    val v = videos.optJSONObject(i) ?: continue
+                    val stream = v.optString("url").trim()
+                    if (stream.isBlank()) continue
+                    val q = when (v.optString("name").lowercase()) {
+                        "mobile" -> 144
+                        "lowest" -> 240
+                        "low" -> 360
+                        "sd" -> 480
+                        "hd" -> 720
+                        "full" -> 1080
+                        "quad" -> 1440
+                        "ultra" -> 2160
+                        else -> getQualityFromName(v.optString("name"))
+                    }
+                    best.add(q to stream)
+                }
+                best.sortedByDescending { it.first }.distinctBy { it.second }.take(1).forEach { (q, stream) ->
+                    callback(
+                        newExtractorLink(
+                            source = this.name,
+                            name = if (q > 0) "$name ${q}p" else name,
+                            url = stream,
+                            type = if (stream.contains(".m3u8")) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
+                        ) {
+                            this.referer = "https://ok.ru/"
+                            this.quality = q
+                            this.headers = okHeaders
+                        }
+                    )
+                    emitted = true
+                }
+            }
+        }
+
+        if (!emitted) {
+            val metadata = Regex(""""metadataUrl"\s*:\s*"([^"]+)""").find(text)?.groupValues?.getOrNull(1)
+            if (!metadata.isNullOrBlank()) {
+                callback(
+                    newExtractorLink(
+                        source = this.name,
+                        name = name,
+                        url = metadata,
+                        type = ExtractorLinkType.DASH
+                    ) {
+                        this.referer = "https://ok.ru/"
+                        this.quality = Qualities.Unknown.value
+                        this.headers = okHeaders
+                    }
+                )
+                emitted = true
+            }
+        }
+        return emitted
     }
 
     private suspend fun emitLulu(
@@ -521,6 +742,12 @@ class PelisGoProvider : MainAPI() {
     ): Boolean {
         if (embedUrl.isBlank()) return false
         var emitted = false
+
+        // 1) Manual Byse resolver first (filemoon.sx embeds on PelisGO use Byse + captcha/PoW).
+        emitted = runCatching { emitFilemoonByse(embedUrl, name, quality, referer, callback) }.getOrDefault(false)
+        if (emitted) return true
+
+        // 2) Built-in extractors.
         runCatching {
             loadExtractor(embedUrl, referer, subtitleCallback) { link ->
                 emitted = true
@@ -534,9 +761,6 @@ class PelisGoProvider : MainAPI() {
                     callback(link)
                 }
             }
-        }
-        if (!emitted) {
-            emitted = runCatching { emitFilemoonByse(embedUrl, name, quality, referer, callback) }.getOrDefault(false)
         }
         if (!emitted) {
             callback(
@@ -660,23 +884,24 @@ class PelisGoProvider : MainAPI() {
         callback: (ExtractorLink) -> Unit
     ): Boolean {
         val uri = runCatching { java.net.URI(embedUrl) }.getOrNull() ?: return false
-        val code = Regex("""/(?:e|embed|sovm9|boh)/([a-z0-9_-]+)""", RegexOption.IGNORE_CASE)
+        val code = Regex("""/(?:e|d|embed|sovm9|boh)/([a-z0-9_-]+)""", RegexOption.IGNORE_CASE)
             .find(uri.path.orEmpty())?.groupValues?.getOrNull(1) ?: return false
         val ua = "Mozilla/5.0 (Linux; Android 6.0.1; SM-G5510 Build/MMB29M) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/59.0.3071.125 Mobile Safari/537.36 SamsungBrowser/7.2"
-        val pageHeaders = mapOf("User-Agent" to ua, "Referer" to referer.ifBlank { "$mainUrl/" })
+        val pageHeaders = mapOf("User-Agent" to ua, "Referer" to referer.ifBlank { "$mainUrl/" }, "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
         val page = app.get(embedUrl, headers = pageHeaders, timeout = 12)
         if (page.code !in 200..399) return false
         val pageUrl = page.url.ifBlank { embedUrl }
         val origin = runCatching { java.net.URI(pageUrl).let { "${it.scheme}://${it.authority}" } }.getOrDefault("${uri.scheme}://${uri.authority}")
         val pagePath = runCatching { java.net.URI(pageUrl).path.orEmpty() }.getOrDefault(uri.path.orEmpty())
-        val embedMode = Regex("""/(?:e|embed|sovm9|boh)/""", RegexOption.IGNORE_CASE).containsMatchIn(pagePath)
+        val embedMode = Regex("""/(?:e|d|embed|sovm9|boh)/""", RegexOption.IGNORE_CASE).containsMatchIn(pagePath)
         val apiPrefix = "$origin/api/videos/$code" + if (embedMode) "/embed" else ""
         val headers = pageHeaders + mapOf(
             "Origin" to origin,
             "Referer" to pageUrl,
             "X-Embed-Origin" to mainUrl,
             "X-Embed-Referer" to "$mainUrl/",
-            "X-Embed-Parent" to embedUrl
+            "X-Embed-Parent" to embedUrl,
+            "Accept" to "application/json, text/plain, */*"
         )
 
         val settingsResp = app.get("$apiPrefix/settings", headers = headers, timeout = 12)
@@ -689,7 +914,7 @@ class PelisGoProvider : MainAPI() {
             val challengeResp = app.post(
                 "$origin/api/videos/access/challenge",
                 headers = headers + mapOf("Content-Type" to "application/json", "Accept" to "application/json"),
-                data = mapOf<String, String>(),
+                json = com.lagradost.nicehttp.JsonAsString("{}"),
                 timeout = 15
             )
             val challenge = runCatching { JSONObject(challengeResp.text) }.getOrNull() ?: return false
@@ -777,35 +1002,59 @@ class PelisGoProvider : MainAPI() {
         )
         val playback = runCatching { JSONObject(playbackResp.text) }.getOrNull() ?: return false
 
-        var sources = playback.optJSONArray("sources")
-        if (sources == null) {
-            val encrypted = playback.optJSONObject("playback")
-            val parts = encrypted?.optJSONArray("key_parts")
-            if (encrypted != null && parts != null && parts.length() > 0) {
-                var keys = (0 until parts.length()).mapNotNull { parts.optString(it).takeIf { s -> s.isNotBlank() } }
-                val version = encrypted.optInt("version", 0)
-                if (version in 1..keys.size) keys = listOf(keys[version - 1], keys[keys.size - version])
-                val key = keys.flatMap { b64DecodeUrlSafe(it).toList() }.toByteArray()
-                val cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
-                cipher.init(
-                    javax.crypto.Cipher.DECRYPT_MODE,
-                    javax.crypto.spec.SecretKeySpec(key, "AES"),
-                    javax.crypto.spec.GCMParameterSpec(128, b64DecodeUrlSafe(encrypted.optString("iv")))
-                )
-                val decrypted = String(cipher.doFinal(b64DecodeUrlSafe(encrypted.optString("payload"))), Charsets.UTF_8)
-                sources = runCatching { JSONObject(decrypted).optJSONArray("sources") }.getOrNull()
+        val directSources = playback.optJSONArray("sources")
+        val sourcePairs = ArrayList<Pair<String, String>>() // label,url
+        if (directSources != null) {
+            for (i in 0 until directSources.length()) {
+                val item = directSources.optJSONObject(i) ?: continue
+                val src = item.optString("url").trim()
+                if (src.isNotBlank()) sourcePairs.add((item.optString("label").ifBlank { item.optString("name") }) to src)
             }
         }
-        if (sources == null || sources.length() == 0) return false
+        if (sourcePairs.isEmpty()) {
+            val enc = playback.optJSONObject("playback")
+            if (enc != null) {
+                val encText = enc.toString()
+                val keyRegex = Regex("\"key_parts\"\\s*:\\s*\\[(.*?)\\]", RegexOption.DOT_MATCHES_ALL)
+                val keys = keyRegex.find(encText)?.groupValues?.getOrNull(1)
+                    ?.let { Regex("\"([^\"]+)\"").findAll(it).map { m -> m.groupValues[1] }.toList() }
+                    ?: emptyList()
+                if (keys.isNotEmpty()) {
+                    var finalKeys: List<String> = keys
+                    val version = Regex("\"version\"\\s*:\\s*(\\d+)").find(encText)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
+                    if (version in 1..finalKeys.size) finalKeys = listOf(finalKeys[version - 1], finalKeys[finalKeys.size - version])
+                    val keyBytes = finalKeys.flatMap { b64DecodeUrlSafe(it).toList() }.toByteArray()
+                    val ivStr = Regex("\"iv\"\\s*:\\s*\"([^\"]+)\"").find(encText)?.groupValues?.getOrNull(1).orEmpty()
+                    val payloadStr = Regex("\"payload\"\\s*:\\s*\"([^\"]+)\"").find(encText)?.groupValues?.getOrNull(1).orEmpty()
+                    val iv = b64DecodeUrlSafe(ivStr)
+                    val payload = b64DecodeUrlSafe(payloadStr)
+                    val cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
+                    cipher.init(
+                        javax.crypto.Cipher.DECRYPT_MODE,
+                        javax.crypto.spec.SecretKeySpec(keyBytes, "AES"),
+                        javax.crypto.spec.GCMParameterSpec(128, iv)
+                    )
+                    val decrypted = String(cipher.doFinal(payload), Charsets.UTF_8)
+                    val srcRegex = Regex("\"url\"\\s*:\\s*\"([^\"]+)\"")
+                    val labelRegex = Regex("\"(?:label|name)\"\\s*:\\s*\"([^\"]*)\"")
+                    val labels = labelRegex.findAll(decrypted).map { it.groupValues[1] }.toList()
+                    val urls = srcRegex.findAll(decrypted).map { it.groupValues[1].replace("\\/", "/") }.toList()
+                    for (i in urls.indices) {
+                        val lab = labels.getOrNull(i).orEmpty()
+                        sourcePairs.add(lab to urls[i])
+                    }
+                }
+            }
+        }
+        if (sourcePairs.isEmpty()) return false
 
         val streamHeaders = mapOf(
             "User-Agent" to ua, "Referer" to pageUrl, "Origin" to origin,
             "X-Embed-Origin" to mainUrl, "X-Embed-Referer" to "$mainUrl/", "X-Embed-Parent" to embedUrl
         )
         var emitted = false
-        for (i in 0 until sources.length()) {
-            val item = sources.optJSONObject(i) ?: continue
-            val src = item.optString("url").trim()
+        for ((_, rawSrc) in sourcePairs) {
+            val src = rawSrc.trim()
             if (src.isBlank()) continue
             val streamUrl = runCatching { java.net.URI(origin).resolve(src).toString() }.getOrDefault(src)
             val isHls = streamUrl.contains(".m3u8", true) || streamUrl.contains(".mpd", true)
