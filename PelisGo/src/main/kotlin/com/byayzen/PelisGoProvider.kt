@@ -300,77 +300,44 @@ class PelisGoProvider : MainAPI() {
 
             val isKeki = isLuluHost(url1) || isLuluHost(url2) || serverName.equals("KeKi", true) || serverName.contains("lulu", true)
             val isFilemoon = isFilemoonHost(url1) || isFilemoonHost(url2) || serverName.contains("filemoon", true)
-            val primaryFallback = listOf(url2, url1).firstOrNull { it.isNotBlank() }.orEmpty()
+            val fallback = listOf(url2, url1).firstOrNull { it.isNotBlank() }.orEmpty()
 
-            // Always make the source visible first (except KeKi raw m3u8 which is not directly playable).
-            if (primaryFallback.isNotBlank() && !isKeki) {
-                runCatching {
-                    emitOnce(
-                        newExtractorLink(
-                            source = this.name,
-                            name = "$label (embed)",
-                            url = primaryFallback,
-                            type = INFER_TYPE
-                        ) {
-                            this.referer = referer
-                            this.quality = quality
-                        }
-                    )
-                }
-            } else if (isKeki && primaryFallback.isNotBlank()) {
-                // KeKi: show embed fallback immediately; real m3u8 may be resolved below.
-                val embed = listOf(url2, url1).firstOrNull { isLuluHost(it) } ?: primaryFallback
-                runCatching {
-                    emitOnce(
-                        newExtractorLink(
-                            source = this.name,
-                            name = "$label (embed)",
-                            url = embed,
-                            type = INFER_TYPE
-                        ) {
-                            this.referer = "$mainUrl/"
-                            this.quality = quality
-                        }
-                    )
-                }
-            }
-
-            // Then try to resolve a better/playable link.
             runCatching {
                 when {
                     isKeki -> {
-                        val embed = listOf(url2, url1).firstOrNull { isLuluHost(it) } ?: url2.ifBlank { url1 }
-                        if (embed.isNotBlank()) {
-                            emitLulu(embed, label, quality, subtitleCallback, ::emitOnce)
-                        }
+                        val embed = listOf(url2, url1).firstOrNull { isLuluHost(it) } ?: fallback
+                        if (embed.isNotBlank()) emitLulu(embed, label, quality, subtitleCallback, ::emitOnce)
                     }
                     isFilemoon -> {
-                        val embed = listOf(url1, url2).firstOrNull { isFilemoonHost(it) } ?: url1.ifBlank { url2 }
-                        emitFilemoon(embed, label, quality, referer, subtitleCallback, ::emitOnce)
+                        val embed = listOf(url1, url2).firstOrNull { isFilemoonHost(it) } ?: fallback
+                        if (embed.isNotBlank()) emitFilemoon(embed, label, quality, referer, subtitleCallback, ::emitOnce)
                     }
                     else -> {
                         val candidates = listOf(url2, url1).filter { it.isNotBlank() }.distinct()
-                        for (finalUrl in candidates) {
-                            emitGeneric(finalUrl, label, quality, referer, subtitleCallback, ::emitOnce)
+                        for (candidate in candidates) {
+                            val before = emittedForSource
+                            emitGeneric(candidate, label, quality, referer, subtitleCallback, ::emitOnce)
+                            if (emittedForSource > before) break
                         }
                     }
                 }
             }
 
-            // Last-resort visibility: never hide a server entry.
-            if (emittedForSource == 0 && primaryFallback.isNotBlank()) {
-                callback(
-                    newExtractorLink(
-                        source = this.name,
-                        name = "$label (embed)",
-                        url = primaryFallback,
-                        type = INFER_TYPE
-                    ) {
-                        this.referer = referer
-                        this.quality = quality
-                    }
-                )
-                emittedForSource++
+            if (emittedForSource == 0 && fallback.isNotBlank()) {
+                runCatching {
+                    callback(
+                        newExtractorLink(
+                            source = this.name,
+                            name = "$label (embed)",
+                            url = fallback,
+                            type = INFER_TYPE
+                        ) {
+                            this.referer = if (isKeki) "$mainUrl/" else referer
+                            this.quality = quality
+                        }
+                    )
+                    emittedForSource++
+                }
             }
 
             if (emittedForSource > 0) found = true
@@ -416,37 +383,6 @@ class PelisGoProvider : MainAPI() {
                     )
                     true
                 }
-                url.contains("ok.ru") || url.contains("okru") -> {
-                    var emitted = false
-                    runCatching {
-                        loadExtractor(url, referer, subtitleCallback) { link ->
-                            emitted = true
-                            callback(link)
-                        }
-                    }
-                    if (!emitted) {
-                        runCatching {
-                            loadExtractor(url, "$mainUrl/", subtitleCallback) { link ->
-                                emitted = true
-                                callback(link)
-                            }
-                        }
-                    }
-                    if (!emitted) {
-                        callback(
-                            newExtractorLink(
-                                source = this.name,
-                                name = "$name (embed)",
-                                url = url,
-                                type = INFER_TYPE
-                            ) {
-                                this.referer = referer
-                                this.quality = quality
-                            }
-                        )
-                    }
-                    true
-                }
                 else -> {
                     var emitted = false
                     runCatching {
@@ -475,8 +411,9 @@ class PelisGoProvider : MainAPI() {
                                 this.quality = quality
                             }
                         )
+                        emitted = true
                     }
-                    true
+                    emitted
                 }
             }
         } catch (_: Throwable) {
