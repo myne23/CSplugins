@@ -285,30 +285,53 @@ class PelisGoProvider : MainAPI() {
             val langName = linkObj.optString("language").ifBlank { "Latino" }
             val qualityText = linkObj.optString("quality")
             val quality = getQualityFromName(qualityText)
-            val url1 = linkObj.optString("url").trim()
-            val url2 = linkObj.optString("fallbackUrl").trim()
+            val url1 = decodeNextUrl(linkObj.optString("url").trim())
+            val url2 = decodeNextUrl(linkObj.optString("fallbackUrl").trim())
             val label = "$serverName [$langName] $qualityText".trim()
 
-            // Prefer fallback embed for hosts with extractors; otherwise use the m3u8 url.
-            val candidates = mutableListOf<String>()
-            if (url2.isNotBlank()) candidates.add(url2)
-            if (url1.isNotBlank()) candidates.add(url1)
-
-            for (raw in candidates) {
-                val finalUrl = decodeNextUrl(raw)
-                val ok = emitLink(finalUrl, label, quality, referer, subtitleCallback, callback)
-                if (ok) {
-                    found = true
-                    // m3u8 is usually the best direct source; no need to emit duplicates for same entry.
-                    if (finalUrl.contains(".m3u8")) break
+            val ok = when {
+                isLuluHost(url1) || isLuluHost(url2) || serverName.equals("KeKi", true) || serverName.contains("lulu", true) -> {
+                    // KeKi/Lulustream: extract m3u8 from the luplay embed page (API m3u8 token can be unusable).
+                    val embed = listOf(url2, url1).firstOrNull { isLuluHost(it) } ?: url2.ifBlank { url1 }
+                    emitLulu(embed, label, quality, subtitleCallback, callback)
+                }
+                isFilemoonHost(url1) || isFilemoonHost(url2) || serverName.contains("filemoon", true) -> {
+                    val embed = listOf(url1, url2).firstOrNull { isFilemoonHost(it) } ?: url1.ifBlank { url2 }
+                    emitFilemoon(embed, label, quality, referer, subtitleCallback, callback)
+                }
+                else -> {
+                    val candidates = mutableListOf<String>()
+                    if (url2.isNotBlank()) candidates.add(url2)
+                    if (url1.isNotBlank()) candidates.add(url1)
+                    var emittedAny = false
+                    for (finalUrl in candidates) {
+                        val emitted = emitGeneric(finalUrl, label, quality, referer, subtitleCallback, callback)
+                        if (emitted) {
+                            emittedAny = true
+                            if (finalUrl.contains(".m3u8")) break
+                        }
+                    }
+                    emittedAny
                 }
             }
+            if (ok) found = true
         }
 
         return found
     }
 
-    private suspend fun emitLink(
+    private fun isLuluHost(url: String): Boolean {
+        val u = url.lowercase()
+        return listOf("luplay", "luluvdo", "lulustream", "lulu.st", "luluvid", "lulu").any { u.contains(it) } &&
+            (u.startsWith("http://") || u.startsWith("https://"))
+    }
+
+    private fun isFilemoonHost(url: String): Boolean {
+        val u = url.lowercase()
+        return listOf("filemoon", "byse").any { u.contains(it) } && u.startsWith("http")
+    }
+
+    private suspend fun emitGeneric(
         url: String,
         name: String,
         quality: Int,
@@ -334,11 +357,6 @@ class PelisGoProvider : MainAPI() {
                     true
                 }
                 url.contains("ok.ru") || url.contains("okru") -> {
-                    loadExtractor(url, referer, subtitleCallback) { link -> callback(link) }
-                    true
-                }
-                url.contains("dood") || url.contains("playmogo") || url.contains("dsvplay") || url.contains("luplay") || url.contains("filemoon") || url.contains("streamtape") -> {
-                    // Try built-in extractors; also expose embed as fallback
                     var emitted = false
                     runCatching {
                         loadExtractor(url, referer, subtitleCallback) { link ->
@@ -346,20 +364,7 @@ class PelisGoProvider : MainAPI() {
                             callback(link)
                         }
                     }
-                    if (!emitted) {
-                        callback(
-                            newExtractorLink(
-                                source = this.name,
-                                name = "$name (embed)",
-                                url = url,
-                                type = ExtractorLinkType.VIDEO
-                            ) {
-                                this.referer = referer
-                                this.quality = quality
-                            }
-                        )
-                    }
-                    true
+                    emitted
                 }
                 else -> {
                     var emitted = false
@@ -373,7 +378,7 @@ class PelisGoProvider : MainAPI() {
                         callback(
                             newExtractorLink(
                                 source = this.name,
-                                name = name,
+                                name = "$name (embed)",
                                 url = url,
                                 type = INFER_TYPE
                             ) {
@@ -388,5 +393,125 @@ class PelisGoProvider : MainAPI() {
         } catch (_: Throwable) {
             false
         }
+    }
+
+    private suspend fun emitLulu(
+        embedUrl: String,
+        name: String,
+        quality: Int,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit
+    ): Boolean {
+        if (embedUrl.isBlank()) return false
+        // 1) Try built-in extractors first.
+        var emitted = false
+        runCatching {
+            loadExtractor(embedUrl, "$mainUrl/", subtitleCallback) { link ->
+                emitted = true
+                callback(link)
+            }
+        }
+        if (emitted) return true
+
+        // 2) Manual unpack (common lulustream/luplay packed player).
+        return try {
+            val page = app.get(
+                embedUrl,
+                headers = mapOf("User-Agent" to headers["User-Agent"].orEmpty(), "Referer" to "$mainUrl/")
+            ).text
+            val m3u8 = unpackJuicyM3u8(page)
+            if (m3u8.isNullOrBlank()) {
+                // last resort: expose embed
+                callback(
+                    newExtractorLink(
+                        source = this.name,
+                        name = "$name (embed)",
+                        url = embedUrl,
+                        type = INFER_TYPE
+                    ) {
+                        this.referer = "$mainUrl/"
+                        this.quality = quality
+                    }
+                )
+                true
+            } else {
+                val origin = runCatching { java.net.URI(embedUrl).let { "${it.scheme}://${it.host}/" } }.getOrDefault("$mainUrl/")
+                callback(
+                    newExtractorLink(
+                        source = this.name,
+                        name = name,
+                        url = m3u8,
+                        type = ExtractorLinkType.M3U8
+                    ) {
+                        this.referer = origin
+                        this.quality = quality
+                        this.headers = mapOf("User-Agent" to headers["User-Agent"].orEmpty(), "Referer" to origin)
+                    }
+                )
+                true
+            }
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun unpackJuicyM3u8(html: String): String? {
+        val packed = Regex("""}\('(.+?)',(\d+),(\d+),'([^']+)'\.split\('\|'\)""", RegexOption.DOT_MATCHES_ALL).find(html)
+            ?: return Regex("""https?://[^\s"']+?master\.m3u8[^\s"']*""").find(html)?.value
+        val (p, aStr, cStr, kStr) = packed.destructured
+        val a = aStr.toIntOrNull() ?: return null
+        var c = cStr.toIntOrNull() ?: return null
+        val k = kStr.split("|")
+        val d = HashMap<String, String>()
+        fun enc(n: Int, base: Int): String {
+            val chars = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+            if (n < base) return chars[n].toString()
+            return enc(n / base, base) + chars[n % base]
+        }
+        while (c-- > 0) {
+            val key = if (a > 10) enc(c, a) else c.toString()
+            d[key] = if (c < k.size && k[c].isNotEmpty()) k[c] else key
+        }
+        val unpacked = Regex("""\b\w+\b""").replace(p) { mr -> d[mr.value] ?: mr.value }
+        return Regex("""https?://[^\s"']+?master\.m3u8[^\s"']*""").find(unpacked)?.value
+            ?: Regex("""file\s*:\s*"([^"]+\.m3u8[^"]*)"""").find(unpacked)?.groupValues?.getOrNull(1)
+    }
+
+    private suspend fun emitFilemoon(
+        embedUrl: String,
+        name: String,
+        quality: Int,
+        referer: String,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit
+    ): Boolean {
+        if (embedUrl.isBlank()) return false
+        var emitted = false
+        runCatching {
+            loadExtractor(embedUrl, referer, subtitleCallback) { link ->
+                emitted = true
+                callback(link)
+            }
+        }
+        if (emitted) return true
+        runCatching {
+            loadExtractor(embedUrl, "$mainUrl/", subtitleCallback) { link ->
+                emitted = true
+                callback(link)
+            }
+        }
+        if (emitted) return true
+        callback(
+            newExtractorLink(
+                source = this.name,
+                name = "$name (embed)",
+                url = embedUrl,
+                type = INFER_TYPE
+            ) {
+                this.referer = referer.ifBlank { "$mainUrl/" }
+                this.quality = quality
+            }
+        )
+        return true
     }
 }
