@@ -1,4 +1,8 @@
-version = 10
+dependencies {
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.1")
+}
+
+version = 11
 
 cloudstream {
     description = "PelisGO - Películas y Series en Español Latino"
