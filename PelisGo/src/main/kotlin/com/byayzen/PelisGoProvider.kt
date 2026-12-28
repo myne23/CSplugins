@@ -839,7 +839,7 @@ class PelisGoProvider : MainAPI() {
         return count
     }
 
-    private suspend fun solveBysePow(nonce: String, difficulty: Int): String? {
+    private fun solveBysePow(nonce: String, difficulty: Int): String? {
         if (difficulty < 0 || difficulty > 32) return null
         if (difficulty <= 0) return "0"
         val started = System.nanoTime()
@@ -847,7 +847,6 @@ class PelisGoProvider : MainAPI() {
         while (counter < 200000 && (System.nanoTime() - started) / 1000000 < 14000) {
             if (byseLeadingZeroBits(byseWorkHash("$nonce:$counter")) >= difficulty) return counter.toString()
             counter++
-            if (counter % 256 == 0) kotlinx.coroutines.yield()
         }
         return null
     }
