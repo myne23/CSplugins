@@ -1,4 +1,4 @@
-version = 9
+version = 10
 
 cloudstream {
     description = "PelisGO - Películas y Series en Español Latino"

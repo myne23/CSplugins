@@ -294,7 +294,16 @@ class PelisGoProvider : MainAPI() {
                 val key = link.url.trim()
                 if (key.isBlank()) return false
                 val norm = key.substringBefore("#")
-                if (!seen.add(norm)) return false
+                // Extra dedupe for voe: same video can appear as different CDN urls.
+                val voeId = Regex("""/(?:e|hls|embed)/([A-Za-z0-9]+)""").find(norm)?.groupValues?.getOrNull(1)
+                    ?: Regex("""[?&]id=([A-Za-z0-9]+)""").find(norm)?.groupValues?.getOrNull(1)
+                val dedupeKey = when {
+                    norm.contains("voe", true) || norm.contains("brittanytotalunder", true) || norm.contains("jilliandescribecompany", true) -> {
+                        if (!voeId.isNullOrBlank()) "voe:$voeId" else "voe:${norm.substringAfter("://").substringBefore("?")}" 
+                    }
+                    else -> norm
+                }
+                if (!seen.add(dedupeKey)) return false
                 callback(link)
                 emittedForSource++
                 return true
@@ -303,6 +312,7 @@ class PelisGoProvider : MainAPI() {
             val isKeki = isLuluHost(url1) || isLuluHost(url2) || serverName.equals("KeKi", true) || serverName.contains("lulu", true)
             val isFilemoon = isFilemoonHost(url1) || isFilemoonHost(url2) || serverName.contains("filemoon", true)
             val isOkru = listOf(url1, url2, serverName).any { it.contains("ok.ru", true) || it.contains("okru", true) || it.contains("odnoklassniki", true) }
+            val isVoe = listOf(url1, url2, serverName).any { it.contains("voe", true) }
             val fallback = listOf(url2, url1).firstOrNull { it.isNotBlank() }.orEmpty()
 
             runCatching {
@@ -310,6 +320,7 @@ class PelisGoProvider : MainAPI() {
                     isKeki -> {
                         val embed = listOf(url2, url1).firstOrNull { isLuluHost(it) } ?: fallback
                         if (embed.isNotBlank()) emitLulu(embed, label, quality, subtitleCallback, ::emitOnce)
+                        // Do NOT emit raw tnmr m3u8 directly; it is often 403 without the right session.
                     }
                     isFilemoon -> {
                         val embed = listOf(url1, url2).firstOrNull { isFilemoonHost(it) } ?: fallback
@@ -318,6 +329,14 @@ class PelisGoProvider : MainAPI() {
                     isOkru -> {
                         val embed = listOf(url1, url2).firstOrNull { it.contains("ok.ru", true) || it.contains("okru", true) } ?: fallback
                         if (embed.isNotBlank()) emitOkru(embed, label, referer, subtitleCallback, ::emitOnce)
+                    }
+                    isVoe -> {
+                        val candidates = listOf(url1, url2).filter { it.isNotBlank() }.distinct()
+                        for (candidate in candidates) {
+                            val before = emittedForSource
+                            emitVoe(candidate, label, quality, referer, subtitleCallback, ::emitOnce)
+                            if (emittedForSource > before) break
+                        }
                     }
                     else -> {
                         // Try extractors; stop after the first candidate that actually yields links.
@@ -363,6 +382,79 @@ class PelisGoProvider : MainAPI() {
     private fun isFilemoonHost(url: String): Boolean {
         val u = url.lowercase()
         return listOf("filemoon", "byse").any { u.contains(it) } && u.startsWith("http")
+    }
+
+    private fun normalizeVoeUrl(url: String): String {
+        return when {
+            url.startsWith("//") -> "https:$url"
+            url.startsWith("http") -> url
+            else -> "https://$url"
+        }
+    }
+
+    private suspend fun emitVoe(
+        url: String,
+        name: String,
+        quality: Int,
+        referer: String,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit
+    ): Boolean {
+        if (url.isBlank()) return false
+        val collected = ArrayList<ExtractorLink>()
+        val initial = normalizeVoeUrl(url)
+        val page = runCatching {
+            app.get(initial, headers = mapOf("User-Agent" to headers["User-Agent"].orEmpty(), "Referer" to referer.ifBlank { "$mainUrl/" }))
+        }.getOrNull()
+        val body = page?.text.orEmpty()
+        val finalUrl = page?.url?.takeIf { it.isNotBlank() } ?: initial
+
+        val redirect = Regex("""window\.location\.href\s*=\s*'([^']+)'""").find(body)?.groupValues?.getOrNull(1)
+            ?: Regex("""window\.location\.href\s*=\s*"([^"]+)"""").find(body)?.groupValues?.getOrNull(1)
+        val realUrl = normalizeVoeUrl((redirect ?: finalUrl)).let { u ->
+            val id = Regex("""/(?:e|embed)/([A-Za-z0-9]+)""").find(initial)?.groupValues?.getOrNull(1)
+                ?: Regex("""/(?:e|embed)/([A-Za-z0-9]+)""").find(u)?.groupValues?.getOrNull(1)
+            if (id != null) {
+                val base = runCatching { java.net.URI(u).let { uri -> "${uri.scheme}://${uri.host}" } }.getOrDefault(u.substringBefore("/e/"))
+                "$base/e/$id"
+            } else u
+        }
+
+        val candidates = listOf(realUrl, finalUrl, initial).map { normalizeVoeUrl(it) }.filter { it.isNotBlank() }.distinct()
+        for (candidate in candidates) {
+            runCatching { loadExtractor(candidate, referer.ifBlank { "$mainUrl/" }, subtitleCallback) { link -> collected.add(link) } }
+            if (collected.isEmpty()) {
+                runCatching { loadExtractor(candidate, "https://voe.sx/", subtitleCallback) { link -> collected.add(link) } }
+            }
+            if (collected.isNotEmpty()) break
+        }
+
+        // Keep only one Voe link: prefer M3U8, drop MP4 duplicates.
+        val hasM3u8 = collected.any { it.url.contains(".m3u8", true) || it.type == ExtractorLinkType.M3U8 }
+        val chosen = when {
+            hasM3u8 -> collected.filter { it.url.contains(".m3u8", true) || it.type == ExtractorLinkType.M3U8 }.take(1)
+            else -> collected.take(1)
+        }
+        var emitted = false
+        for (link in chosen) {
+            callback(link)
+            emitted = true
+        }
+        if (!emitted) {
+            callback(
+                newExtractorLink(
+                    source = this.name,
+                    name = "$name (embed)",
+                    url = realUrl,
+                    type = INFER_TYPE
+                ) {
+                    this.referer = referer.ifBlank { "$mainUrl/" }
+                    this.quality = quality
+                }
+            )
+            emitted = true
+        }
+        return emitted
     }
 
     private suspend fun emitGeneric(
@@ -443,13 +535,14 @@ class PelisGoProvider : MainAPI() {
         var emitted = false
         // 1) Manual parse first (gives stable HLS when available).
         emitted = runCatching { emitOkruManual(url, name, referer, callback) }.getOrDefault(false)
-        if (emitted) return true
 
-        // 2) CloudStream built-in extractor fallback.
-        runCatching {
-            loadExtractor(url, referer, subtitleCallback) { link ->
-                emitted = true
-                callback(link)
+        // 2) CloudStream built-in extractor fallback (also try if manual failed).
+        if (!emitted) {
+            runCatching {
+                loadExtractor(url, referer, subtitleCallback) { link ->
+                    emitted = true
+                    callback(link)
+                }
             }
         }
         if (!emitted) {
@@ -460,15 +553,23 @@ class PelisGoProvider : MainAPI() {
                 }
             }
         }
+        // 3) Direct embed fallback so source is never hidden.
         if (!emitted) {
+            val embed = when {
+                url.contains("/videoembed/") -> url
+                else -> {
+                    val id = Regex("""(?:video/|videoembed/|/)(\d{6,})""").find(url)?.groupValues?.getOrNull(1)
+                    if (id != null) "https://ok.ru/videoembed/$id" else url
+                }
+            }
             callback(
                 newExtractorLink(
                     source = this.name,
                     name = "$name (embed)",
-                    url = url,
+                    url = embed,
                     type = INFER_TYPE
                 ) {
-                    this.referer = referer.ifBlank { "https://ok.ru/" }
+                    this.referer = "https://ok.ru/"
                     this.quality = getQualityFromName(name)
                 }
             )
