@@ -3,6 +3,7 @@ package com.byayzen
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.*
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -24,15 +25,13 @@ import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.URI
+import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
-import java.security.KeyFactory
 import java.security.KeyPairGenerator
 import java.security.MessageDigest
 import java.security.Signature
 import java.security.interfaces.ECPublicKey
 import java.security.spec.ECGenParameterSpec
-import java.security.spec.ECPoint
-import java.security.spec.ECPublicKeySpec
 import java.util.Base64
 import java.util.Locale
 import java.util.UUID
@@ -40,10 +39,8 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import javax.crypto.Cipher
-import javax.crypto.KeyAgreement
 import javax.crypto.Mac
 import javax.crypto.spec.GCMParameterSpec
-import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
 class PelisGoProvider : MainAPI() {
@@ -90,16 +87,6 @@ class PelisGoProvider : MainAPI() {
         val VOE_TOKEN = Regex("""name=["']_token["'][^>]+value=["']([^"']+)["']""")
         val VOE_CHALLENGE = Regex("""<altcha-widget[^>]+challenge=["']([^"']+)["']""")
         val VOE_SOURCE = Regex(""""source"\s*:\s*"([^"]+)"""")
-
-        fun ivFor(i: Int): ByteArray {
-            val iv = ByteArray(16)
-            var x = i
-            for (p in 15 downTo 12) {
-                iv[p] = (x and 0xff).toByte()
-                x = x ushr 8
-            }
-            return iv
-        }
 
         val OK_HLS_URL = Regex(
             """"(?:hlsManifestUrl|hlsMasterPlaylistUrl|ondemandHls)"\s*:\s*"(https?://[^"]+)"""",
@@ -522,8 +509,11 @@ class PelisGoProvider : MainAPI() {
 
         if (jobs.isEmpty()) return false
 
+        val seenSubUrls = ConcurrentHashMap.newKeySet<String>()
         val safeSubs: (SubtitleFile) -> Unit = { sub ->
-            synchronized(subtitleCallback) { subtitleCallback(sub) }
+            if (seenSubUrls.add(sub.url)) {
+                synchronized(subtitleCallback) { subtitleCallback(sub) }
+            }
         }
 
         // 2) Resolver en paralelo con timeout por fuente para que una fuente lenta no bloquee al resto.
@@ -615,7 +605,7 @@ class PelisGoProvider : MainAPI() {
             SourceKind.FILEMOON -> resolveByse(job, subtitleCallback)
             SourceKind.OKRU -> resolveOkRu(job, pageReferer, subtitleCallback)
             SourceKind.VOE -> resolveVoe(job, pageReferer, subtitleCallback)
-            SourceKind.PEESTREAM -> resolvePeeStream(job)
+            SourceKind.PEESTREAM -> resolvePeeStream(job, subtitleCallback)
             SourceKind.GENERIC -> resolveGeneric(job, pageReferer, subtitleCallback)
         }
     }
@@ -1790,20 +1780,58 @@ class PelisGoProvider : MainAPI() {
     }
 
     // -----------------------
-    // PeeStream — ECDH P-256 + HKDF + AES-GCM (clave) y AES-128-CBC (segmentos) servido
-    // como HLS estándar a través de un mini-servidor local en 127.0.0.1.
+    // PeeStream — HLS AES-128 nativo: ExoPlayer descarga y descifra directamente por
+    // HTTPS video (index.m3u8 + segmentos), audio y la clave (#EXT-X-KEY sin IV usa
+    // como IV el numero de secuencia, igual que el cifrado de PeeStream).
+    // El servidor local solo entrega playlists m3u8 pequenas pregeneradas en memoria
+    // (nunca proxifica ni descifra segmentos), por lo que no penaliza FPS ni CPU.
     // -----------------------
-    private suspend fun resolvePeeStream(job: SourceJob): List<ExtractorLink> {
+    private class PeeAudioTrack(
+        val id: String,
+        val label: String,
+        val lang: String,
+        val tg: Boolean,
+        val durs: List<String>,
+        val td: Int
+    )
+
+    private class PeeSession(
+        val files: Map<String, String>,
+        val createdAt: Long = System.currentTimeMillis()
+    )
+
+    private class PeeBuildResult(
+        val masterUrl: String,
+        val subtitles: List<SubtitleFile>
+    )
+
+    private val peeHttpClient: OkHttpClient by lazy {
+        rawClient.newBuilder()
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(8, TimeUnit.SECONDS)
+            .callTimeout(10, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .build()
+    }
+
+    private suspend fun resolvePeeStream(
+        job: SourceJob,
+        subtitleCallback: (SubtitleFile) -> Unit
+    ): List<ExtractorLink> {
         val pageInput = listOf(job.url1, job.url2).firstOrNull {
             it.startsWith("http") && (it.contains("peeplayer") || it.contains("peestream") || it.contains("/e/"))
         } ?: job.url1
         if (pageInput.isBlank()) return emptyList()
 
-        val localUrl = fetchPeeLocalUrl(pageInput) ?: return emptyList()
+        val built = fetchPeeSession(pageInput) ?: return emptyList()
+        for (sub in built.subtitles) {
+            runCatching { subtitleCallback(sub) }
+        }
         return listOf(
             makeM3u8(
                 label = job.label,
-                url = localUrl,
+                url = built.masterUrl,
                 referer = pageInput,
                 quality = job.quality,
                 streamHeaders = mapOf("User-Agent" to DESKTOP_UA, "Accept" to "*/*")
@@ -1811,81 +1839,223 @@ class PelisGoProvider : MainAPI() {
         )
     }
 
-    private suspend fun fetchPeeLocalUrl(inputUrl: String): String? = withContext(Dispatchers.IO) {
+    private suspend fun fetchPeeSession(inputUrl: String): PeeBuildResult? = withContext(Dispatchers.IO) {
         try {
             val initReq = Request.Builder().url(inputUrl)
                 .header("User-Agent", DESKTOP_UA)
                 .header("Referer", "$mainUrl/")
                 .header("Accept", "text/html,*/*")
                 .build()
-            val (code, html, pageUrl) = byseClient.newCall(initReq).execute().use { resp ->
+            val (code, html, pageUrl) = peeHttpClient.newCall(initReq).execute().use { resp ->
                 Triple(resp.code, resp.body.string(), resp.request.url.toString())
             }
             if (code != 200 || html.isBlank()) return@withContext null
 
             val pageUri = URI(pageUrl)
             val origin = "${pageUri.scheme}://${pageUri.authority}"
-            val strimBase = Regex("""var STRIM_BASE\s*=\s*"([^"]+)"""").find(html)?.groupValues?.getOrNull(1) ?: origin
-            val msgId = Regex("""var MSG_ID\s*=\s*(\d+)""").find(html)?.groupValues?.getOrNull(1) ?: return@withContext null
-            var kart = Regex("""var KART\s*=\s*"([^"]+)"""").find(html)?.groupValues?.getOrNull(1) ?: return@withContext null
-            val dursRaw = Regex("""var VID_DURS\s*=\s*(\[.*?\])\s*;""", RegexOption.DOT_MATCHES_ALL).find(html)
-                ?.groupValues?.getOrNull(1) ?: return@withContext null
-            val arr = JSONArray(dursRaw)
-            val durs = ArrayList<Double>(arr.length())
-            for (i in 0 until arr.length()) durs.add(arr.optDouble(i, 6.0))
-            if (durs.isEmpty()) return@withContext null
-            val vidTd = Regex("""var VID_TD\s*=\s*(\d+)""").find(html)?.groupValues?.getOrNull(1)?.toIntOrNull()
-                ?: (durs.maxOrNull() ?: 6.0).toInt()
+            val msgId = Regex("""\bMSG_ID\s*=\s*(\d+)""").find(html)?.groupValues?.getOrNull(1)
+                ?: return@withContext null
+            val strimBase = Regex("""\bSTRIM_BASE\s*=\s*"([^"]+)"""").find(html)?.groupValues?.getOrNull(1)
+                ?.takeIf { it.startsWith("http") } ?: origin
+            val stok = Regex("""\bSTOK\s*=\s*"([^"]+)"""").find(html)?.groupValues?.getOrNull(1).orEmpty()
 
-            val bases = LinkedHashSet<String>()
-            bases.add("$origin/b/$msgId")
-            bases.add("$strimBase/b/$msgId")
+            val tracks = parsePeeTracks(html)
 
-            // Renovar KART si está por expirar (igual que __PPK en el player)
-            kart = renewKartIfNeeded(kart, msgId, origin, pageUrl)
+            coroutineScope {
+                val videoDeferred = async { probePeeVideo(msgId, origin, strimBase) }
+                val subsDeferred = async { fetchPeeSubtitleVtts(stok, strimBase, msgId, html) }
+                val baseDeferred = HashMap<Int, Deferred<String?>>()
+                for ((idx, t) in tracks.withIndex()) {
+                    if (t.id.isNotEmpty()) {
+                        baseDeferred[idx] = async { findPeeAudioBase(t, msgId, origin, strimBase) }
+                    }
+                }
 
-            val key = unwrapPeeKey(kart, msgId, origin, pageUrl) ?: return@withContext null
-            PeeLocalServer.publish(
-                PeeSession(
-                    key = key,
-                    pageUrl = pageUrl,
-                    origin = origin,
-                    bases = bases.toList(),
-                    durs = durs,
-                    targetDuration = vidTd,
-                    createdAt = System.currentTimeMillis()
-                )
-            )
+                val video = videoDeferred.await() ?: return@coroutineScope null
+                val (vidPlaylistUrl, keyUri) = video
+
+                // Regla del player oficial: hay pistas de audio en grupo salvo que AUDS
+                // este vacio o solo tenga la pista muxeada en el video (id == "").
+                val hasAud = tracks.size > 1 || (tracks.size == 1 && tracks[0].id.isNotEmpty())
+                val files = LinkedHashMap<String, String>()
+                val mediaEntries = ArrayList<Triple<PeeAudioTrack, String, String?>>() // track, name, uri (null = muxed)
+
+                if (hasAud) {
+                    for ((idx, t) in tracks.withIndex()) {
+                        val cleanName = t.label.ifBlank { if (t.lang.startsWith("es")) "Español" else "Audio" }
+                            .replace("\"", "").replace("\\", "").trim()
+                            .ifBlank { "Audio" }
+                        if (t.id.isEmpty()) {
+                            mediaEntries.add(Triple(t, cleanName, null))
+                        } else {
+                            val base = baseDeferred[idx]?.await() ?: continue
+                            val fname = "aud_${mediaEntries.size}.m3u8"
+                            files[fname] = buildPeeAudioPlaylist(t.durs, t.td, base, keyUri)
+                            mediaEntries.add(Triple(t, cleanName, fname))
+                        }
+                    }
+                    if (mediaEntries.isEmpty()) return@coroutineScope null
+                }
+
+                val masterSb = StringBuilder("#EXTM3U\n#EXT-X-VERSION:6\n")
+                if (hasAud) {
+                    val defaultIdx = pickPeeDefaultAudio(mediaEntries.map { it.first })
+                    for ((i, entry) in mediaEntries.withIndex()) {
+                        val t = entry.first
+                        val isDefault = i == defaultIdx
+                        val langTag = when (t.lang) {
+                            "spa" -> "es"
+                            "eng" -> "en"
+                            else -> t.lang
+                        }
+                        masterSb.append("#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio\",NAME=\"").append(entry.second).append('"')
+                        if (langTag.isNotBlank()) masterSb.append(",LANGUAGE=\"").append(langTag).append('"')
+                        masterSb.append(",DEFAULT=").append(if (isDefault) "YES" else "NO")
+                            .append(",AUTOSELECT=").append(if (isDefault) "YES" else "NO")
+                        if (entry.third != null) {
+                            masterSb.append(",URI=\"").append(entry.third).append('"')
+                        }
+                        masterSb.append('\n')
+                    }
+                }
+                masterSb.append("#EXT-X-STREAM-INF:BANDWIDTH=4500000")
+                if (hasAud) masterSb.append(",AUDIO=\"audio\"")
+                masterSb.append('\n').append(vidPlaylistUrl).append('\n')
+                files["master.m3u8"] = masterSb.toString()
+
+                val subPairs = subsDeferred.await()
+                for ((i, pair) in subPairs.withIndex()) {
+                    files["sub_$i.vtt"] = pair.second
+                }
+                val masterUrl = PeeLocalServer.publish(files) ?: return@coroutineScope null
+                val localBase = masterUrl.substringBeforeLast('/')
+                val localSubs = ArrayList<SubtitleFile>()
+                for ((i, pair) in subPairs.withIndex()) {
+                    localSubs.add(newSubtitleFile(pair.first, "$localBase/sub_$i.vtt") {})
+                }
+                PeeBuildResult(masterUrl, localSubs)
+            }
         } catch (_: Exception) {
             null
         }
     }
 
-    private fun renewKartIfNeeded(kart: String, msgId: String, origin: String, pageUrl: String): String {
-        val parts = kart.split(".")
-        val ts = parts.getOrNull(1)?.toLongOrNull() ?: 0L
-        if (ts * 1000L > System.currentTimeMillis() + 30_000L && parts.size == 5) return kart
-        return renewKart(kart, msgId, origin, pageUrl) ?: kart
+    private fun parsePeeTracks(html: String): List<PeeAudioTrack> {
+        val raw = extractPeeJsonArray(html, "AUDS") ?: return emptyList()
+        val arr = runCatching { JSONArray(raw) }.getOrNull() ?: return emptyList()
+        val out = ArrayList<PeeAudioTrack>()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val id = o.optString("id", "").trim()
+            val label = o.optString("label", "").trim()
+            var lang = o.optString("lang", "").trim().lowercase(Locale.US)
+            if (lang.isBlank()) {
+                val ll = label.lowercase(Locale.US)
+                lang = when {
+                    ll.contains("latino") || ll.contains("espa") || ll.contains("castellano") -> "es"
+                    ll.contains("english") || ll.contains("ingl") -> "en"
+                    else -> ""
+                }
+            }
+            val durs = ArrayList<String>()
+            val dursArr = o.optJSONArray("durs")
+            if (dursArr != null) {
+                for (j in 0 until dursArr.length()) {
+                    val d = dursArr.optDouble(j, Double.NaN)
+                    if (!d.isNaN() && d > 0.0) {
+                        durs.add(java.math.BigDecimal.valueOf(d).stripTrailingZeros().toPlainString())
+                    }
+                }
+            }
+            // Una pista separada sin duraciones no se puede mapear a segmentos.
+            if (id.isNotEmpty() && durs.isEmpty()) continue
+            val maxDur = durs.maxOfOrNull { it.toDoubleOrNull() ?: 6.0 } ?: 6.0
+            val td = maxOf(o.optInt("td", 0), kotlin.math.ceil(maxDur).toInt(), 1)
+            out.add(PeeAudioTrack(id, label, lang, o.optBoolean("tg", false), durs, td))
+        }
+        return out
     }
 
-    private fun renewKart(kart: String, msgId: String, origin: String, pageUrl: String): String? {
-        val body = JSONObject().put("m", msgId.toLong()).put("k", kart).put("o", 1).toString()
-        val hosts = listOf("https://peestream.com", origin).distinct()
-        for (host in hosts) {
+    private fun extractPeeJsonArray(html: String, name: String): String? {
+        val m = Regex("""\b$name\s*=\s*\[""").find(html) ?: return null
+        val start = m.range.last
+        var depth = 0
+        var inStr = false
+        var esc = false
+        var j = start
+        while (j < html.length) {
+            val c = html[j]
+            if (inStr) {
+                if (esc) esc = false
+                else if (c == '\\') esc = true
+                else if (c == '"') inStr = false
+            } else {
+                when (c) {
+                    '"' -> inStr = true
+                    '[' -> depth++
+                    ']' -> {
+                        depth--
+                        if (depth == 0) return html.substring(start, j + 1)
+                    }
+                }
+            }
+            j++
+        }
+        return null
+    }
+
+    private fun pickPeeDefaultAudio(tracks: List<PeeAudioTrack>): Int {
+        val pref = tracks.indexOfFirst { isSpanishPeeTrack(it) }
+        return if (pref >= 0) pref else 0
+    }
+
+    private fun isSpanishPeeTrack(t: PeeAudioTrack): Boolean {
+        if (t.lang.startsWith("es") || t.lang == "spa") return true
+        val l = t.label.lowercase(Locale.US)
+        return l.contains("español") || l.contains("latino") || l.contains("castellano")
+    }
+
+    private fun buildPeeAudioPlaylist(durs: List<String>, td: Int, base: String, keyUri: String): String {
+        val sb = StringBuilder()
+        sb.append("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:").append(maxOf(td, 1))
+            .append("\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n")
+            .append("#EXT-X-KEY:METHOD=AES-128,URI=\"").append(keyUri).append("\"\n")
+        for (i in durs.indices) {
+            sb.append("#EXTINF:").append(durs[i]).append(",\n")
+                .append(base).append("/seg").append(i.toString().padStart(5, '0')).append(".ts\n")
+        }
+        sb.append("#EXT-X-ENDLIST\n")
+        return sb.toString()
+    }
+
+    private fun probePeeVideo(msgId: String, origin: String, strimBase: String): Pair<String, String>? {
+        val bases = LinkedHashSet<String>()
+        bases.add("$origin/b/$msgId")
+        bases.add("https://peeplayer.com/b/$msgId")
+        bases.add("$strimBase/b/$msgId")
+        for (base in bases) {
+            val playlistUrl = "$base/index.m3u8"
             try {
-                val req = Request.Builder().url("$host/kx")
+                val req = Request.Builder().url(playlistUrl)
                     .header("User-Agent", DESKTOP_UA)
-                    .header("Content-Type", "text/plain")
-                    .header("Origin", origin)
-                    .header("Referer", pageUrl)
                     .header("Accept", "*/*")
-                    .post(body.toRequestBody(TEXT_PLAIN_MEDIA))
                     .build()
-                byseClient.newCall(req).execute().use { resp ->
+                peeHttpClient.newCall(req).execute().use { resp ->
                     if (resp.code == 200) {
-                        val j = JSONObject(resp.body.string())
-                        val nk = j.optString("k")
-                        if (nk.split(".").size == 5) return nk
+                        val text = resp.body.string()
+                        if (text.startsWith("#EXTM3U") && text.contains("#EXT-X-KEY")) {
+                            val hasSeg = text.lineSequence().any { it.isNotBlank() && !it.startsWith("#") }
+                            if (hasSeg) {
+                                val rawKey = Regex("""#EXT-X-KEY:[^\r\n]*URI="([^"]+)"""")
+                                    .find(text)?.groupValues?.getOrNull(1)
+                                val keyUri = if (!rawKey.isNullOrBlank()) {
+                                    runCatching { URI(playlistUrl).resolve(rawKey).toString() }.getOrDefault(rawKey)
+                                } else {
+                                    "https://pee.xtremestream.xyz/k/$msgId"
+                                }
+                                return playlistUrl to keyUri
+                            }
+                        }
                     }
                 }
             } catch (_: Exception) {
@@ -1894,183 +2064,131 @@ class PelisGoProvider : MainAPI() {
         return null
     }
 
-    private fun unwrapPeeKey(kartIn: String, msgId: String, origin: String, pageUrl: String): ByteArray? {
-        var kart = kartIn
-        val info = "pp-kx-v1|$msgId".toByteArray(StandardCharsets.UTF_8)
-        val msgNum: Any = msgId.toLong()
+    private fun findPeeAudioBase(t: PeeAudioTrack, msgId: String, origin: String, strimBase: String): String? {
+        val bases = LinkedHashSet<String>()
+        val audSuffix = if (t.id == "eng") "" else "/${t.id}"
+        if (t.tg) {
+            bases.add("$origin/b/$msgId/${t.id}")
+            bases.add("https://peeplayer.com/b/$msgId/${t.id}")
+        }
+        bases.add("$strimBase/aud/$msgId$audSuffix")
+        bases.add("https://fntgt.xtremestream.xyz/aud/$msgId$audSuffix")
+        if (!t.tg) {
+            bases.add("$origin/b/$msgId/${t.id}")
+            bases.add("https://peeplayer.com/b/$msgId/${t.id}")
+        }
+        bases.add("$origin/aud/$msgId$audSuffix")
 
-        val g = KeyPairGenerator.getInstance("EC")
-        g.initialize(ECGenParameterSpec("secp256r1"))
-        val kp = g.generateKeyPair()
-        val pub = kp.public as ECPublicKey
-        val pubRaw = ByteArray(65)
-        pubRaw[0] = 4
-        System.arraycopy(fixed32(pub.w.affineX), 0, pubRaw, 1, 32)
-        System.arraycopy(fixed32(pub.w.affineY), 0, pubRaw, 33, 32)
-        val pubB64 = Base64.getEncoder().encodeToString(pubRaw)
-
-        val body = JSONObject()
-            .put("m", msgNum)
-            .put("k", kart)
-            .put("p", pubB64)
-            .toString()
-
-        for (round in 0 until 2) {
-            var saw403 = false
-            val nonceHex = kart.split(".").getOrNull(2).orEmpty()
-            val salt = hexToBytes(nonceHex) ?: ByteArray(16)
-            for (host in listOf("https://peestream.com", origin).distinct()) {
-                try {
-                    val req = Request.Builder().url("$host/kx")
-                        .header("User-Agent", DESKTOP_UA)
-                        .header("Content-Type", "text/plain")
-                        .header("Origin", origin)
-                        .header("Referer", pageUrl)
-                        .header("Accept", "*/*")
-                        .header("Sec-Fetch-Dest", "empty")
-                        .header("Sec-Fetch-Mode", "cors")
-                        .post(body.toRequestBody(TEXT_PLAIN_MEDIA))
-                        .build()
-                    byseClient.newCall(req).execute().use { resp ->
-                        val text = resp.body.string()
-                        if (resp.code == 200) {
-                            val j = JSONObject(text)
-                            val sBytes = b64Dec(j.optString("s"))
-                            if (sBytes.size < 65) continue
-                            val sx = BigInteger(1, sBytes.copyOfRange(1, 33))
-                            val sy = BigInteger(1, sBytes.copyOfRange(33, 65))
-                            val params = pub.params
-                            val srvPub = KeyFactory.getInstance("EC").generatePublic(ECPublicKeySpec(ECPoint(sx, sy), params))
-                            val ka = KeyAgreement.getInstance("ECDH")
-                            ka.init(kp.private)
-                            ka.doPhase(srvPub, true)
-                            val bits = ka.generateSecret()
-                            val omot = hkdfSha256(bits, salt, info, 32)
-                            val cg = Cipher.getInstance("AES/GCM/NoPadding")
-                            cg.init(Cipher.DECRYPT_MODE, SecretKeySpec(omot, "AES"), GCMParameterSpec(128, b64Dec(j.optString("i"))))
-                            cg.updateAAD(info)
-                            val key = cg.doFinal(b64Dec(j.optString("c")))
-                            if (key.size == 16) return key
-                        } else if (resp.code == 403) {
-                            saw403 = true
-                        }
-                    }
-                } catch (_: Exception) {
-                }
-            }
-            if (saw403 && round == 0) {
-                val nk = renewKart(kart, msgId, origin, pageUrl)
-                if (nk != null) kart = nk
-            }
+        for (base in bases) {
+            if (probePeeAudioSegment("$base/seg00000.ts")) return base
         }
         return null
     }
 
-    private fun hkdfSha256(ikm: ByteArray, salt: ByteArray, info: ByteArray, len: Int): ByteArray {
-        val m = Mac.getInstance("HmacSHA256")
-        m.init(SecretKeySpec(salt, "HmacSHA256"))
-        val prk = m.doFinal(ikm)
-        m.init(SecretKeySpec(prk, "HmacSHA256"))
-        var t = ByteArray(0)
-        var out = ByteArray(0)
-        var c = 1
-        while (out.size < len) {
-            m.update(t); m.update(info); m.update(c.toByte())
-            t = m.doFinal()
-            val b = ByteArrayOutputStream()
-            b.write(out); b.write(t)
-            out = b.toByteArray()
-            c++
+    private fun probePeeAudioSegment(url: String): Boolean {
+        return try {
+            val req = Request.Builder().url(url)
+                .header("User-Agent", DESKTOP_UA)
+                .header("Accept", "*/*")
+                .build()
+            peeHttpClient.newCall(req).execute().use { resp ->
+                if (resp.code != 200) return@use false
+                val input = resp.body.byteStream()
+                val buf = ByteArray(4096)
+                var total = 0
+                while (total < buf.size) {
+                    val n = input.read(buf, total, buf.size - total)
+                    if (n <= 0) break
+                    total += n
+                }
+                total >= 188
+            }
+        } catch (_: Exception) {
+            false
         }
-        return out.copyOf(len)
     }
 
-    private class PeeSession(
-        val key: ByteArray,
-        val pageUrl: String,
-        val origin: String,
-        val bases: List<String>,
-        val durs: List<Double>,
-        val targetDuration: Int,
-        val createdAt: Long
-    ) {
-        private val cache = object : LinkedHashMap<Int, ByteArray>(32, 0.75f, true) {
-            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, ByteArray>?): Boolean = size > 24
+    // Obtiene los WebVTT de PeeStream (/subcast es el endpoint oficial de pistas VTT)
+    // para guardarlos ya descargados en memoria local: el reproductor los pide a 127.0.0.1
+    // y nunca sufre 403 por User-Agent ni caducidad del token STOK a mitad de pelicula.
+    private suspend fun fetchPeeSubtitleVtts(
+        stok: String,
+        strimBase: String,
+        msgId: String,
+        html: String
+    ): List<Pair<String, String>> = coroutineScope {
+        if (stok.isBlank()) return@coroutineScope emptyList()
+        val raw = extractPeeJsonArray(html, "SUBS") ?: return@coroutineScope emptyList()
+        val arr = runCatching { JSONArray(raw) }.getOrNull() ?: return@coroutineScope emptyList()
+        val encT = URLEncoder.encode(stok, "UTF-8")
+        val validCode = Regex("""[A-Za-z0-9_]+""")
+        val usedLabels = HashSet<String>()
+
+        data class PendingSub(val label: String, val url: String)
+
+        val pending = ArrayList<PendingSub>()
+        for (i in 0 until minOf(arr.length(), 8)) {
+            val so = arr.optJSONObject(i) ?: continue
+            val code = so.optString("lang", "").trim()
+            if (!validCode.matches(code)) continue
+            val srl = so.optString("srl", "").ifBlank { so.optString("kod", "") }.lowercase(Locale.US)
+            val rawLabel = so.optString("label", "")
+                .replace(Regex("""\s*\[[^\]]*]"""), "")
+                .replace(Regex("""\s*\(forced\)""", RegexOption.IGNORE_CASE), "")
+                .trim(' ', '-', '\u2013', ':')
+            val lowerCode = code.lowercase(Locale.US)
+            val baseName = when {
+                srl.startsWith("es") || lowerCode.startsWith("es") -> "Español"
+                srl.startsWith("en") || lowerCode.startsWith("en") -> "Inglés"
+                rawLabel.isNotBlank() -> rawLabel
+                else -> code
+            }
+            val isForced = lowerCode.contains("forced") || rawLabel.contains("forzado", ignoreCase = true) ||
+                so.optString("label", "").contains("forced", ignoreCase = true)
+            val baseLabel = if (isForced) "$baseName (Forzado)" else baseName
+            var label = baseLabel
+            var n = 2
+            while (!usedLabels.add(label)) {
+                label = "$baseLabel $n"
+                n++
+            }
+            pending.add(PendingSub(label, "$strimBase/subcast/$msgId/$code?t=$encT&sub=vtt"))
         }
 
-        fun playlist(): String {
-            val td = maxOf(targetDuration, (durs.maxOrNull() ?: 6.0).toInt(), 1)
-            val sb = StringBuilder()
-            sb.append("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:").append(td)
-                .append("\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n")
-            for (i in durs.indices) {
-                sb.append("#EXTINF:").append(String.format(Locale.US, "%.3f", durs[i])).append(",\nseg").append(i).append(".ts\n")
-            }
-            sb.append("#EXT-X-ENDLIST\n")
-            return sb.toString()
-        }
-
-        fun segment(i: Int, client: OkHttpClient): ByteArray? {
-            synchronized(cache) {
-                cache[i]?.let { return it }
-            }
-            val pad = String.format(Locale.US, "%05d", i)
-            for (attempt in 0 until 3) {
-                for (base in bases) {
-                    try {
-                        val req = Request.Builder().url("$base/seg$pad.ts")
-                            .header("User-Agent", DESKTOP_UA)
-                            .header("Referer", pageUrl)
-                            .header("Origin", origin)
-                            .header("Accept", "*/*")
-                            .build()
-                        client.newCall(req).execute().use { resp ->
-                            if (resp.code == 200) {
-                                val ct = resp.body.bytes()
-                                if (ct.isNotEmpty() && ct.size % 16 == 0) {
-                                    val c = Cipher.getInstance("AES/CBC/PKCS5Padding")
-                                    c.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), IvParameterSpec(ivFor(i)))
-                                    val pt = c.doFinal(ct)
-                                    if (pt.isNotEmpty() && (pt[0].toInt() and 0xff) == 0x47) {
-                                        synchronized(cache) { cache[i] = pt }
-                                        return pt
-                                    }
-                                }
-                            }
-                        }
-                    } catch (_: Exception) {
+        val defs = pending.map { item ->
+            async {
+                runCatching {
+                    val req = Request.Builder().url(item.url)
+                        .header("User-Agent", DESKTOP_UA)
+                        .header("X-XS-P", "1")
+                        .header("X-Strim-Token", stok)
+                        .build()
+                    val text = peeHttpClient.newCall(req).execute().use { resp ->
+                        if (resp.code != 200) return@use null
+                        resp.body.string()
                     }
-                }
-                try { Thread.sleep(200L * (attempt + 1)) } catch (_: InterruptedException) { return null }
+                    if (text != null && text.startsWith("WEBVTT") && text.contains("-->")) {
+                        item.label to text
+                    } else null
+                }.getOrNull()
             }
-            return null
         }
+        defs.map { it.await() }.filterNotNull()
     }
 
     private object PeeLocalServer {
         private var socket: ServerSocket? = null
         private val sessions = ConcurrentHashMap<String, PeeSession>()
-        private val byseClient: OkHttpClient by lazy {
-            OkHttpClient.Builder()
-                .connectTimeout(12, TimeUnit.SECONDS)
-                .readTimeout(20, TimeUnit.SECONDS)
-                .callTimeout(25, TimeUnit.SECONDS)
-                .followRedirects(true)
-                .build()
-        }
 
-        // Exponer cliente para que PeeSession pueda usarlo
-        fun client(): OkHttpClient = byseClient
-
-        private val workers = Executors.newFixedThreadPool(10) { r ->
-            Thread(r).apply { isDaemon = true; name = "PelisGo-PeeServer" }
+        private val workers = Executors.newFixedThreadPool(4) { r ->
+            Thread(r).apply { isDaemon = true; name = "PelisGo-PeeM3u8" }
         }
 
         @Synchronized
         private fun ensureStarted(): ServerSocket? {
             socket?.let { if (!it.isClosed) return it }
             return try {
-                val created = ServerSocket(0, 64, InetAddress.getByName("127.0.0.1"))
+                val created = ServerSocket(0, 32, InetAddress.getByName("127.0.0.1"))
                 socket = created
                 Thread {
                     while (!created.isClosed) {
@@ -2081,34 +2199,37 @@ class PelisGoProvider : MainAPI() {
                             if (created.isClosed) break
                         }
                     }
-                }.apply { isDaemon = true; name = "PelisGo-PeeAccept" }.start()
+                }.apply { isDaemon = true; name = "PelisGo-PeeM3u8Accept" }.start()
                 created
             } catch (_: Exception) {
                 null
             }
         }
 
-        fun publish(session: PeeSession): String? {
+        fun publish(files: Map<String, String>): String? {
             val srv = ensureStarted() ?: return null
-            if (sessions.size > 8) {
-                val cutoff = System.currentTimeMillis() - 2 * 60 * 60 * 1000L
+            if (sessions.size >= 16) {
+                val cutoff = System.currentTimeMillis() - 3 * 60 * 60 * 1000L
                 sessions.entries.removeIf { it.value.createdAt < cutoff }
+                while (sessions.size >= 16) {
+                    val eldest = sessions.entries.minByOrNull { it.value.createdAt } ?: break
+                    sessions.remove(eldest.key)
+                }
             }
             val token = UUID.randomUUID().toString().replace("-", "")
-            sessions[token] = session
-            return "http://127.0.0.1:${srv.localPort}/pee/$token/playlist.m3u8"
+            sessions[token] = PeeSession(files)
+            return "http://127.0.0.1:${srv.localPort}/pee/$token/master.m3u8"
         }
 
         private fun serve(client: Socket) {
             try {
-                client.soTimeout = 20_000
+                client.soTimeout = 15_000
                 client.tcpNoDelay = true
                 val reader = client.getInputStream().bufferedReader(Charsets.ISO_8859_1)
                 val requestLine = reader.readLine() ?: return
-                var rangeHeader: String? = null
                 var line = reader.readLine()
-                while (line != null && line.isNotEmpty()) {
-                    if (line.startsWith("Range:", ignoreCase = true)) rangeHeader = line.substring(6).trim()
+                var count = 0
+                while (line != null && line.isNotEmpty() && count++ < 64) {
                     line = reader.readLine()
                 }
                 val parts = requestLine.split(" ")
@@ -2118,78 +2239,34 @@ class PelisGoProvider : MainAPI() {
                 val out = client.getOutputStream()
 
                 if (segs.size != 3 || segs[0] != "pee") {
-                    writeEmpty(out, 404, "Not Found")
+                    writeEmpty(out)
                     return
                 }
-                val session = sessions[segs[1]]
-                if (session == null) {
-                    writeEmpty(out, 404, "Not Found")
+                val bodyText = sessions[segs[1]]?.files?.get(segs[2])
+                if (bodyText == null || method !in listOf("GET", "HEAD")) {
+                    writeEmpty(out)
                     return
                 }
-
-                when {
-                    segs[2].endsWith(".m3u8") -> {
-                        val body = session.playlist().toByteArray(StandardCharsets.UTF_8)
-                        writeBytes(out, 200, "application/vnd.apple.mpegurl; charset=utf-8", body, method != "HEAD")
-                    }
-                    segs[2].startsWith("seg") && segs[2].endsWith(".ts") -> {
-                        val idx = segs[2].removePrefix("seg").removeSuffix(".ts").toIntOrNull()
-                        val data = if (idx != null && idx >= 0 && idx < session.durs.size) session.segment(idx, PeeLocalServer.client()) else null
-                        if (data == null) {
-                            writeEmpty(out, 502, "Bad Gateway")
-                        } else {
-                            // Soportar peticiones Range del reproductor
-                            var start = 0
-                            var end = data.size - 1
-                            var status = 200
-                            var extra = ""
-                            if (rangeHeader != null && rangeHeader.startsWith("bytes=")) {
-                                val spec = rangeHeader.removePrefix("bytes=").split(",")[0].split("-")
-                                val rs = spec.getOrNull(0)?.trim()?.toIntOrNull()
-                                val re = spec.getOrNull(1)?.trim()?.toIntOrNull()
-                                if (rs != null && rs in data.indices) {
-                                    start = rs
-                                    end = minOf(re ?: (data.size - 1), data.size - 1)
-                                    if (end >= start) {
-                                        status = 206
-                                        extra = "Content-Range: bytes $start-$end/${data.size}\r\n"
-                                    } else {
-                                        start = 0; end = data.size - 1
-                                    }
-                                }
-                            }
-                            val slice = if (start == 0 && end == data.size - 1) data else data.copyOfRange(start, end + 1)
-                            val hdr = "HTTP/1.1 $status ${if (status == 206) "Partial Content" else "OK"}\r\n" +
-                                "Content-Type: video/mp2t\r\n" +
-                                "Content-Length: ${slice.size}\r\n" +
-                                "Accept-Ranges: bytes\r\n" +
-                                extra +
-                                "Access-Control-Allow-Origin: *\r\n" +
-                                "Connection: close\r\n\r\n"
-                            out.write(hdr.toByteArray(StandardCharsets.ISO_8859_1))
-                            if (method != "HEAD") out.write(slice)
-                            out.flush()
-                        }
-                    }
-                    else -> writeEmpty(out, 404, "Not Found")
-                }
+                val body = bodyText.toByteArray(StandardCharsets.UTF_8)
+                val hdr = "HTTP/1.1 200 OK\r\n" +
+                    "Content-Type: " + (if (segs[2].endsWith(".vtt")) "text/vtt; charset=utf-8" else "application/vnd.apple.mpegurl; charset=utf-8") + "\r\n" +
+                    "Cache-Control: no-store, no-cache, must-revalidate\r\n" +
+                    "Pragma: no-cache\r\n" +
+                    "Content-Length: ${body.size}\r\n" +
+                    "Access-Control-Allow-Origin: *\r\n" +
+                    "Connection: close\r\n\r\n"
+                out.write(hdr.toByteArray(StandardCharsets.ISO_8859_1))
+                if (method != "HEAD") out.write(body)
+                out.flush()
             } catch (_: Exception) {
-                // El reproductor cortó la conexión (seek/abort): normal
+                // Cliente cerro la conexion: normal
             } finally {
                 try { client.close() } catch (_: Exception) {}
             }
         }
 
-        private fun writeEmpty(out: java.io.OutputStream, status: Int, text: String) {
-            out.write("HTTP/1.1 $status $text\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(StandardCharsets.ISO_8859_1))
-            out.flush()
-        }
-
-        private fun writeBytes(out: java.io.OutputStream, status: Int, mime: String, body: ByteArray, includeBody: Boolean) {
-            val hdr = "HTTP/1.1 $status OK\r\nContent-Type: $mime\r\nContent-Length: ${body.size}\r\n" +
-                "Access-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n"
-            out.write(hdr.toByteArray(StandardCharsets.ISO_8859_1))
-            if (includeBody) out.write(body)
+        private fun writeEmpty(out: java.io.OutputStream) {
+            out.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n".toByteArray(StandardCharsets.ISO_8859_1))
             out.flush()
         }
     }
